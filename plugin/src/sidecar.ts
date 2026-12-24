@@ -80,6 +80,9 @@ export type Status = {
   budget: number | null
   forever: boolean
   statusIp: string | null
+  stopped?: boolean
+  stopGeneration?: number
+  instanceId?: string
 }
 
 export type RotateResult = {
@@ -88,6 +91,9 @@ export type RotateResult = {
   ip?: string
   tried?: number
   message: string
+  stopped?: boolean
+  stopGeneration?: number
+  instanceId?: string
 }
 
 export type AgentsState = {
@@ -262,12 +268,13 @@ export class Sidecar {
     }
   }
 
-  status(): Promise<Status> {
-    return this.get<Status>("/status")
+  status(timeoutMs = 180_000): Promise<Status> {
+    return this.get<Status>("/status", timeoutMs)
   }
 
-  rotate(): Promise<RotateResult> {
-    return this.post<RotateResult>("/rotate")
+  rotate(stopGeneration?: number): Promise<RotateResult> {
+    const suffix = typeof stopGeneration === "number" ? `?stopGeneration=${stopGeneration}` : ""
+    return this.post<RotateResult>(`/rotate${suffix}`)
   }
 
   newIp(): Promise<RotateResult> {
@@ -282,7 +289,7 @@ export class Sidecar {
     return this.post("/clear-burned")
   }
 
-  cancel() {
+  cancel(): Promise<{ ok: boolean; message?: string; stopped?: boolean; stopGeneration?: number; instanceId?: string }> {
     return this.post("/cancel")
   }
 
@@ -329,8 +336,20 @@ export class Sidecar {
     return this.post<{ ok: boolean; applied?: boolean }>("/tokens/record", { sessionID, tokens, ...(ip ? { ip } : {}) })
   }
 
-  stopForever() {
-    return this.post<{ ok: boolean; message?: string }>("/stop-forever")
+  stopForever(): Promise<{
+    ok: boolean
+    message?: string
+    stopped?: boolean
+    stopGeneration?: number
+    instanceId?: string
+  }> {
+    return this.post<{
+      ok: boolean
+      message?: string
+      stopped?: boolean
+      stopGeneration?: number
+      instanceId?: string
+    }>("/stop-forever")
   }
 
   fetchProxyList(url: string) {
@@ -343,7 +362,14 @@ export class Sidecar {
 
   /** Hand a free-limit session to the sidecar watch loop; true means it owns rotation + resume. */
   requestLimitRecovery(sessionID: string) {
-    return this.post<{ ok: boolean; handled?: boolean; message?: string }>("/request-limit-recovery", { sessionID })
+    return this.post<{
+      ok: boolean
+      handled?: boolean
+      message?: string
+      stopped?: boolean
+      stopGeneration?: number
+      instanceId?: string
+    }>("/request-limit-recovery", { sessionID })
   }
 
   history(): Promise<{ ok: boolean; history: { at: number; mode: string; ok: boolean; ip?: string }[] }> {

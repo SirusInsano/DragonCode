@@ -793,6 +793,7 @@ pub fn spawn_new_ip(tx: mpsc::Sender<WorkerMsg>, waker: Option<Waker>) {
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
             .unwrap_or_default();
+        infinite_core::engine::clear_stop();
         let res = infinite_core::engine::new_ip().await;
         let after = infinite_core::engine::get_mode()
             .ok()

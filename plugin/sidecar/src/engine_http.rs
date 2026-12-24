@@ -146,6 +146,11 @@ fn record_history(mode: &str, ok: bool, ip: &str) {
 }
 
 fn record_result(mode: &str, result: &Value) {
+    // A rotation cancelled by Stop returns `stopped` (or lands after the latch), so it must not
+    // write connection history or settle open limit events as a successful recovery.
+    if result["stopped"].as_bool() == Some(true) || eng::is_stopped() {
+        return;
+    }
     let ok = result["ok"].as_bool() == Some(true);
     let ip = result["ip"].as_str().unwrap_or("");
     let reported = result["mode"].as_str().filter(|s| !s.is_empty()).unwrap_or(mode);
@@ -160,6 +165,21 @@ fn now_ms_u64() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Identifies this sidecar process. The plugin shares Stop state across reloaded instances, so a
+/// fresh sidecar's generation starting back at zero must reset that shared gate instead of being
+/// mistaken for an older reply from the previous process.
+fn instance_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}-{nanos}", std::process::id())
+    })
+    .as_str()
 }
 
 fn events_file() -> std::path::PathBuf {
@@ -500,6 +520,9 @@ async fn status(state: &State) -> Value {
         "budget": if busy { last.as_ref().and_then(|e| e.budget) } else { None },
         "forever": last.as_ref().map(|e| e.forever).unwrap_or(false),
         "statusIp": last.as_ref().and_then(|e| e.ip.clone()),
+        "stopped": eng::is_stopped(),
+        "stopGeneration": eng::stop_generation(),
+        "instanceId": instance_id(),
     })
 }
 
@@ -651,13 +674,36 @@ pub async fn dispatch(
             }
         }
 
-        ("POST", "/rotate") | ("POST", "/new-ip") => match eng::new_ip().await {
-            Ok(v) => {
-                let mode = eng::get_mode().ok().and_then(|m| m.as_str().map(ToOwned::to_owned)).unwrap_or_else(|| "NONE".into());
-                record_result(&mode, &v);
-                ok(clean(v))
+        ("POST", "/rotate") => {
+            let expected = param(query, "stopGeneration").and_then(|s| s.trim().parse::<u64>().ok());
+            if eng::is_stopped() || expected.is_some_and(|g| g != eng::stop_generation()) {
+                return ok(json!({
+                    "ok": false,
+                    "stopped": true,
+                    "stopGeneration": eng::stop_generation(),
+                    "message": "Stopped.",
+                    "instanceId": instance_id(),
+                }));
             }
-            Err(e) => err(e),
+            match eng::new_ip().await {
+                Ok(v) => {
+                    let mode = eng::get_mode().ok().and_then(|m| m.as_str().map(ToOwned::to_owned)).unwrap_or_else(|| "NONE".into());
+                    record_result(&mode, &v);
+                    ok(clean(v))
+                }
+                Err(e) => err(e),
+            }
+        }
+        ("POST", "/new-ip") => {
+            eng::clear_stop();
+            match eng::new_ip().await {
+                Ok(v) => {
+                    let mode = eng::get_mode().ok().and_then(|m| m.as_str().map(ToOwned::to_owned)).unwrap_or_else(|| "NONE".into());
+                    record_result(&mode, &v);
+                    ok(clean(v))
+                }
+                Err(e) => err(e),
+            }
         },
 
         ("POST", "/mode") => {
@@ -667,6 +713,7 @@ pub async fn dispatch(
                 Ok(m) => m,
                 Err(message) => return (400, json!({ "ok": false, "message": message })),
             };
+            eng::clear_stop();
             if mode == "AUTO" {
                 if let Err(e) = eng::set_auto_route(true) {
                     return err(e);
@@ -694,26 +741,41 @@ pub async fn dispatch(
         ("POST", "/clear-burned") => done(eng::clear_burned().await),
         ("POST", "/check-ip") => done(eng::check_ip().await),
         ("GET", "/diagnostics") => done(eng::diagnostics_logs()),
-        ("POST", "/prepare") => done(eng::prepare_mode().await),
+        ("POST", "/prepare") => {
+            eng::clear_stop();
+            done(eng::prepare_mode().await)
+        }
         ("POST", "/cancel") => {
-            eng::cancel_rotation();
-            let cleared = if !eng::is_rotating() {
-                eng::force_unlock(None)
-                    .ok()
-                    .and_then(|v| v.as_str().map(ToOwned::to_owned))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            eng::reset_for_stop();
+            let cleared = eng::force_unlock(None)
+                .ok()
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default();
             let msg = if cleared.is_empty() {
                 "Cancelled pending connection change.".to_string()
             } else {
                 format!("Cancelled pending change and cleared lock ({cleared}).")
             };
             eng::clear_status();
-            ok(json!({ "ok": true, "message": msg }))
+            ok(json!({
+                "ok": true,
+                "message": msg,
+                "stopped": true,
+                "stopGeneration": eng::stop_generation(),
+                "instanceId": instance_id(),
+            }))
         }
-        ("POST", "/stop-forever") => done(eng::stop_rotate_forever()),
+        ("POST", "/stop-forever") => match eng::stop_rotate_forever() {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("stopped".into(), Value::Bool(true));
+                    obj.insert("stopGeneration".into(), Value::from(eng::stop_generation()));
+                    obj.insert("instanceId".into(), Value::String(instance_id().to_string()));
+                }
+                ok(v)
+            }
+            Err(e) => err(e),
+        },
         ("POST", "/proxy/fetch-list") => {
             let url = body["url"]
                 .as_str()
@@ -740,11 +802,26 @@ pub async fn dispatch(
             if session_id.is_empty() {
                 return (400, json!({ "ok": false, "message": "sessionID is required" }));
             }
+            if eng::is_stopped() {
+                return ok(json!({
+                    "ok": true,
+                    "handled": false,
+                    "stopped": true,
+                    "stopGeneration": eng::stop_generation(),
+                    "instanceId": instance_id(),
+                }));
+            }
             // Record first: a fast rotation can finish and settle the event before the handler
             // returns, and the event must exist for that recovery to attach to.
             record_limit_event(&session_id);
             let handled = infinite_core::watch::request_limit_recovery(&session_id);
-            ok(json!({ "ok": true, "handled": handled }))
+            ok(json!({
+                "ok": true,
+                "handled": handled,
+                "stopped": eng::is_stopped(),
+                "stopGeneration": eng::stop_generation(),
+                "instanceId": instance_id(),
+            }))
         }
         ("POST", "/auto-route") => {
             let on = match query_bool(query, "on") {
@@ -754,13 +831,16 @@ pub async fn dispatch(
             };
             done(eng::set_auto_route(on))
         }
-        ("POST", "/auto-connect") => match eng::auto_connect().await {
-            Ok(v) => {
-                record_result("AUTO", &v);
-                ok(clean(v))
+        ("POST", "/auto-connect") => {
+            eng::clear_stop();
+            match eng::auto_connect().await {
+                Ok(v) => {
+                    record_result("AUTO", &v);
+                    ok(clean(v))
+                }
+                Err(e) => err(e),
             }
-            Err(e) => err(e),
-        },
+        }
         ("POST", "/force-unlock") => {
             let res = eng::force_unlock(None);
             eng::clear_status();
@@ -879,4 +959,107 @@ mod tests {
         assert!(query_bool("on=maybe", "on").is_err());
     }
 
+    static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn isolated_state_dir(tag: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "infinite-sidecar-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = host::HostPaths {
+            state_dir: Some(dir.clone()),
+            user_data_dir: Some(dir.clone()),
+            data_dir: Some(dir.clone()),
+            config_dir: Some(dir.clone()),
+            ..host::HostPaths::default()
+        };
+        host::set_host_paths(paths);
+        dir
+    }
+
+    #[tokio::test]
+    async fn stop_replies_hand_the_generation_and_refuse_stale_work() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = isolated_state_dir("stop-reply");
+        eng::clear_stop();
+        let state = State::new();
+
+        let (code, canceled) = dispatch("POST", "/cancel", "", &json!({}), &state).await;
+        assert_eq!(code, 200);
+        assert_eq!(canceled["ok"], true);
+        assert_eq!(canceled["stopped"], true);
+        let gen_after_cancel = canceled["stopGeneration"]
+            .as_u64()
+            .expect("cancel reply carries stopGeneration");
+        assert!(eng::is_stopped());
+        let id = canceled["instanceId"].as_str().unwrap_or("").to_string();
+        assert!(!id.is_empty());
+        assert_eq!(id, instance_id());
+
+        let (_, canceled_again) = dispatch("POST", "/cancel", "", &json!({}), &state).await;
+        let gen2 = canceled_again["stopGeneration"].as_u64().unwrap();
+        assert!(gen2 > gen_after_cancel, "a repeat Stop keeps moving the generation");
+
+        let (code, rotated) = dispatch("POST", "/rotate", "", &json!({}), &state).await;
+        assert_eq!(code, 200);
+        assert_eq!(rotated["ok"], false);
+        assert_eq!(rotated["stopped"], true);
+        assert_eq!(rotated["stopGeneration"].as_u64(), Some(gen2));
+        assert_eq!(rotated["message"], "Stopped.");
+        assert_eq!(rotated["instanceId"].as_str(), Some(id.as_str()));
+
+        // An explicit action clears the latch, but a caller still holding the pre-clear
+        // generation is refused rather than starting a new IP.
+        eng::clear_stop();
+        assert!(!eng::is_stopped());
+        let stale_query = format!("stopGeneration={}", gen2 - 1);
+        let (_, stale) = dispatch("POST", "/rotate", &stale_query, &json!({}), &state).await;
+        assert_eq!(stale["ok"], false);
+        assert_eq!(stale["stopped"], true);
+        assert_eq!(stale["stopGeneration"].as_u64(), Some(gen2));
+        assert_eq!(stale["message"], "Stopped.");
+
+        eng::reset_for_stop();
+        let gen3 = eng::stop_generation();
+        assert!(eng::is_stopped());
+        let (code, recovery) = dispatch(
+            "POST",
+            "/request-limit-recovery",
+            "",
+            &json!({ "sessionID": "ses_stop_reply_test" }),
+            &state,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(recovery["ok"], true);
+        assert_eq!(recovery["handled"], false);
+        assert_eq!(recovery["stopped"], true);
+        assert_eq!(recovery["stopGeneration"].as_u64(), Some(gen3));
+        assert_eq!(recovery["instanceId"].as_str(), Some(id.as_str()));
+
+        let (code, status_body) = dispatch("GET", "/status", "", &json!({}), &state).await;
+        assert_eq!(code, 200);
+        assert_eq!(status_body["stopped"], true);
+        assert_eq!(status_body["stopGeneration"].as_u64(), Some(gen3));
+        assert_eq!(status_body["instanceId"].as_str(), Some(id.as_str()));
+
+        let (code, forever) = dispatch("POST", "/stop-forever", "", &json!({}), &state).await;
+        assert_eq!(code, 200);
+        assert_eq!(forever["ok"], true);
+        assert_eq!(forever["stopped"], true);
+        let gen4 = forever["stopGeneration"].as_u64().unwrap();
+        assert!(gen4 > gen3);
+        assert_eq!(forever["instanceId"].as_str(), Some(id.as_str()));
+        assert!(eng::is_stopped());
+        assert_eq!(forever["message"], "Stopped continuous rotation and turned the option off.");
+
+        eng::clear_stop();
+        host::set_host_paths(host::HostPaths::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

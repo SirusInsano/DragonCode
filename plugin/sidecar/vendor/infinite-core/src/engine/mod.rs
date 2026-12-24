@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tor_proxy::{
@@ -218,6 +218,25 @@ pub fn pending_insert(session_id: &str) {
     {
         g.insert(session_id.to_string());
     }
+}
+
+/// Inserts only while no Stop has happened since `generation` was captured. The check runs under
+/// the pending-set lock, the same lock Stop takes in `pending_take_all`, so a racing Stop either
+/// clears this entry or makes the insert fail; no queued session outlives the Stop press.
+pub(crate) fn pending_insert_for(session_id: &str, generation: u64) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    let Ok(mut g) = pending_set().lock() else {
+        return false;
+    };
+    if STOPPED.load(Ordering::SeqCst)
+        || stop_generation_epoch().load(Ordering::SeqCst) != generation
+    {
+        return false;
+    }
+    g.insert(session_id.to_string());
+    true
 }
 
 pub fn pending_contains(session_id: &str) -> bool {
@@ -1348,9 +1367,39 @@ async fn mode_live(mode: &str) -> bool {
 static SWITCH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static SWITCH_EPOCH: OnceLock<AtomicU64> = OnceLock::new();
 static ROTATE_CANCEL: OnceLock<AtomicU64> = OnceLock::new();
+static STOP_GENERATION: OnceLock<AtomicU64> = OnceLock::new();
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 fn rotate_cancel_epoch() -> &'static AtomicU64 {
     ROTATE_CANCEL.get_or_init(|| AtomicU64::new(0))
+}
+
+fn stop_generation_epoch() -> &'static AtomicU64 {
+    STOP_GENERATION.get_or_init(|| AtomicU64::new(0))
+}
+
+/// Monotonic marker bumped by every Stop press. Tasks and plugin workflows capture it when they
+/// start, so work started before Stop stays invalid even if a later explicit action clears the
+/// stopped latch.
+pub fn stop_generation() -> u64 {
+    stop_generation_epoch().load(Ordering::SeqCst)
+}
+
+/// Whether an explicit Stop is active. Automatic limit recovery, watch retries and plugin
+/// auto-resume stay off until the user starts an explicit rotation/route change.
+pub fn is_stopped() -> bool {
+    STOPPED.load(Ordering::SeqCst)
+}
+
+/// Clears the Stop latch for an explicit user action (new IP, rotate, mode pick, auto-connect).
+/// The generation stays where it is; anything spawned before Stop keeps its older generation.
+pub fn clear_stop() {
+    STOPPED.store(false, Ordering::SeqCst);
+}
+
+pub(crate) fn stop_changed(generation: u64) -> bool {
+    STOPPED.load(Ordering::SeqCst)
+        || stop_generation_epoch().load(Ordering::SeqCst) != generation
 }
 
 pub(crate) fn rotate_cancel_token() -> u64 {
@@ -1417,16 +1466,25 @@ pub fn is_recovering() -> bool {
 /// Clears the stored rotation status so a stale wait message cannot survive a cancel or mode
 /// switch. Leaves the recent-status history alone.
 pub fn clear_status() {
-    emit_status_event(StatusEvent {
+    // An explicit Stop clears the slot through this path while `is_stopped()` is already true;
+    // the clearing event must still reach the hook so no stale wait message survives.
+    emit_status_event_unchecked(StatusEvent {
         rotating: false,
         recovering: Some(false),
         ..Default::default()
     });
 }
 
-pub(crate) fn emit_status_event(mut ev: StatusEvent) {
+pub(crate) fn emit_status_event(ev: StatusEvent) {
+    if is_stopped() {
+        return;
+    }
+    emit_status_event_unchecked(ev);
+}
+
+fn emit_status_event_unchecked(mut ev: StatusEvent) {
     if !ev.message.is_empty() {
-        let _ = auto_status(ev.message.clone(), None, None);
+        let _ = auto_status_unchecked(ev.message.clone(), None, None);
     }
     if ev.recovering.is_none() && is_recovering() {
         ev.recovering = Some(true);
@@ -1863,14 +1921,26 @@ pub fn force_unlock(now: Option<f64>) -> Result<Value, String> {
     Ok(Value::String(holder))
 }
 
-/// Interrupts any active IP rotation loop immediately, frees the lock, clears pending resumes,
-/// and turns the `rotateForever` option off.
-pub fn stop_rotate_forever() -> Result<Value, String> {
+/// Shared Stop reset used by both `/cancel` and `/stop-forever`: latch the stopped state, bump
+/// the stop generation and cancel token, purge every watch queue/retry/limit-swap marker and
+/// pending resume, and clear the status slot. In-flight tasks captured an older generation or
+/// cancel token and abort on their next check; new automatic work sees `is_stopped()`.
+pub fn reset_for_stop() {
+    STOPPED.store(true, Ordering::SeqCst);
+    stop_generation_epoch().fetch_add(1, Ordering::SeqCst);
     cancel_rotation();
-    update_saved(|s| s.rotate_forever = false);
+    crate::watch::reset_watch_state();
     pending_take_all();
+    clear_status();
+}
+
+/// Interrupts any active IP rotation loop immediately, frees the lock, clears pending resumes,
+/// resets all watch/retry/limit-swap state, and turns the `rotateForever` option off.
+pub fn stop_rotate_forever() -> Result<Value, String> {
+    reset_for_stop();
+    update_saved(|s| s.rotate_forever = false);
     let holder = force_unlock(None).unwrap_or_else(|_| Value::String(String::new()));
-    let _ = auto_status("auto-rotate stopped and option turned off.".into(), Some(true), None);
+    let _ = auto_status_unchecked("auto-rotate stopped and option turned off.".into(), Some(true), None);
     clear_status();
     let msg = holder
         .as_str()
@@ -1895,8 +1965,17 @@ pub fn lock_holder(now: Option<f64>) -> Result<Value, String> {
 
 /// Port of `rotateOnly` (`infinite.ts:1290`).
 pub async fn rotate_only() -> Result<Value, String> {
+    rotate_only_cancellable(None).await
+}
+
+/// `rotate_only` for the watchdog path: a rotation that was started before Stop must not apply
+/// its result or status once the cancel token or stop latch moved, even if Stop was cleared.
+pub(crate) async fn rotate_only_cancellable(cancel_at: Option<u64>) -> Result<Value, String> {
     let mode = load_saved().mode;
-    let res = rotate(mode).await?;
+    let res = rotate_cancellable(mode, cancel_at).await?;
+    if is_cancelled(cancel_at) || is_stopped() || res["stopped"].as_bool() == Some(true) {
+        return Ok(stopped_value(load_saved().mode));
+    }
     Ok(remember_result(res))
 }
 
@@ -1977,16 +2056,20 @@ fn route_is_spent(fails: i64, limit_streak: i64, auto_route: bool) -> bool {
 /// is back" true instead of hopeful: an address that answers "limit" is spent, so the next one is
 /// tried, up to `max_tries` addresses. With nothing connected it connects WARP first.
 pub(crate) async fn rotate_until_answer(max_tries: i64) -> Result<Value, String> {
-    rotate_until_answer_from(max_tries, 0).await
+    let cancel_at = rotate_cancel_token();
+    rotate_until_answer_from(max_tries, 0, cancel_at).await
 }
 
 /// The same hunt, with `base` carrying the addresses an earlier call in this recovery already
 /// spent. The watch loop retries a spent route every few minutes; without the base the counter
 /// restarts at 1 on every retry, so a rotation that keeps failing reads "1/?" forever.
-pub(crate) async fn rotate_until_answer_from(max_tries: i64, base: i64) -> Result<Value, String> {
+pub(crate) async fn rotate_until_answer_from(
+    max_tries: i64,
+    base: i64,
+    cancel_at: u64,
+) -> Result<Value, String> {
     let _rotating = RotationGuard::enter();
     let start = switch_ticket();
-    let cancel_at = rotate_cancel_token();
     let before = load_saved().mode;
     let old_ip = st().lock().ok().and_then(|g| g.known.get(&before).cloned());
     let direct = before.is_empty() || before == "NONE";
@@ -1999,7 +2082,7 @@ pub(crate) async fn rotate_until_answer_from(max_tries: i64, base: i64) -> Resul
             "message": "None is a direct connection: it has no IP to change. Pick a route first."
         }));
     }
-    if rotation_cancelled(cancel_at) {
+    if rotation_cancelled(cancel_at) || is_stopped() {
         return Ok(stopped_value(before));
     }
     touch_lock();
@@ -2256,6 +2339,7 @@ pub fn set_auto_route(on: bool) -> Result<Value, String> {
 /// "Auto": the first route of `AUTO_ORDER` that connects, and Direct when none does — unless
 /// fail-closed is on, in which case no route also means no egress at all.
 pub async fn auto_connect() -> Result<Value, String> {
+    let stop_gen = stop_generation();
     let start = switch_ticket();
     let entry_mode = load_saved().mode;
     for mode in AUTO_ORDER {
@@ -2265,7 +2349,13 @@ pub async fn auto_connect() -> Result<Value, String> {
             if cut_after(start) {
                 return Ok(superseded());
             }
+            if stop_changed(stop_gen) {
+                return Ok(stopped_value(load_saved().mode));
+            }
             let mut v = switch_mode(mode.into()).await?;
+            if stop_changed(stop_gen) {
+                return Ok(stopped_value(load_saved().mode));
+            }
             // A newer click took over: that pick wins, Auto stops here.
             if v["superseded"].as_bool() == Some(true) {
                 return Ok(v);
@@ -2282,12 +2372,18 @@ pub async fn auto_connect() -> Result<Value, String> {
     if cut_after(start) {
         return Ok(superseded());
     }
+    if stop_changed(stop_gen) {
+        return Ok(stopped_value(load_saved().mode));
+    }
     if load_saved().fail_closed {
         // No route connected and fail-closed is on: put back the route the person had before Auto
         // tried (it may still answer later), and never persist NONE — the gate goes direct only in
         // NONE, so landing there would leak the real address.
         if entry_mode != "NONE" {
             let back = switch_mode(entry_mode.clone()).await?;
+            if stop_changed(stop_gen) {
+                return Ok(stopped_value(load_saved().mode));
+            }
             if back["superseded"].as_bool() == Some(true) {
                 return Ok(back);
             }
@@ -2301,6 +2397,9 @@ pub async fn auto_connect() -> Result<Value, String> {
         }));
     }
     let mut v = switch_mode("NONE".into()).await?;
+    if stop_changed(stop_gen) {
+        return Ok(stopped_value(load_saved().mode));
+    }
     if v["superseded"].as_bool() == Some(true) {
         return Ok(v);
     }
@@ -2313,26 +2412,45 @@ pub async fn auto_connect() -> Result<Value, String> {
 /// Auto only: the next route of `AUTO_ORDER`, after the one in use, that connects and whose address
 /// answers. When none does, the route in use is put back.
 pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
+    let stop_gen = stop_generation();
     let start = switch_ticket();
     let current = load_saved().mode;
     for mode in AUTO_ORDER.iter().filter(|m| **m != current) {
         if cut_after(start) {
             return Some(superseded());
         }
+        if stop_changed(stop_gen) {
+            return Some(stopped_value(load_saved().mode));
+        }
         let Ok(v) = switch_mode((*mode).into()).await else {
+            if stop_changed(stop_gen) {
+                return Some(stopped_value(load_saved().mode));
+            }
             continue;
         };
+        if stop_changed(stop_gen) {
+            return Some(stopped_value(load_saved().mode));
+        }
         if v["superseded"].as_bool() == Some(true) {
             return Some(v);
         }
         if v["ok"].as_bool() == Some(true) && probe_state(command.to_vec(), None).await == "ok" {
+            if stop_changed(stop_gen) {
+                return Some(stopped_value(load_saved().mode));
+            }
             return Some(remember_result(v));
         }
     }
     if cut_after(start) {
         return Some(superseded());
     }
+    if stop_changed(stop_gen) {
+        return Some(stopped_value(load_saved().mode));
+    }
     let _ = switch_mode(current).await;
+    if stop_changed(stop_gen) {
+        return Some(stopped_value(load_saved().mode));
+    }
     None
 }
 
@@ -2346,18 +2464,29 @@ pub async fn new_ip() -> Result<Value, String> {
         Err(e) => {
             let mode = load_saved().mode;
             let msg = format!("{}: {e}", probe::mode_label(&mode));
-            emit_status_event(StatusEvent {
-                rotating: false,
-                recovering: Some(false),
-                attempt: None,
-                budget: None,
-                forever: false,
-                message: msg,
-                ip: None,
-            });
+            if !is_stopped() {
+                emit_status_event(StatusEvent {
+                    rotating: false,
+                    recovering: Some(false),
+                    attempt: None,
+                    budget: None,
+                    forever: false,
+                    message: msg,
+                    ip: None,
+                });
+            }
             return Err(e);
         }
     };
+    if out["stopped"].as_bool() == Some(true) || is_stopped() {
+        // Stop that landed while the final probe answered still owns the result; do not report a
+        // fresh exit or write a note for work whose generation is stale.
+        return Ok(if out["stopped"].as_bool() == Some(true) {
+            out
+        } else {
+            stopped_value(load_saved().mode)
+        });
+    }
     if out["ok"].as_bool() == Some(true)
         && let Ok(checked) = check_ip().await
         && checked["ok"].as_bool() == Some(true)
@@ -2401,6 +2530,19 @@ pub async fn hunt_ip(
 
 /// Port of `autoStatus` (`infinite.ts:1443`).
 pub fn auto_status(
+    text: String,
+    done: Option<bool>,
+    time_str: Option<String>,
+) -> Result<Value, String> {
+    // Stale rotation/probe/retry tasks that outlive a Stop press must not rewrite the status note
+    // after the stop; only the stop path itself records its own final note via the unchecked form.
+    if is_stopped() {
+        return Ok(js::undefined());
+    }
+    auto_status_unchecked(text, done, time_str)
+}
+
+fn auto_status_unchecked(
     text: String,
     done: Option<bool>,
     time_str: Option<String>,
@@ -3120,6 +3262,14 @@ mod tests {
             g.probe_done.remove(fresh);
             g.probe_done.remove(old);
         }
+    }
+
+    #[test]
+    fn pending_insert_for_rejects_a_stale_stop_generation() {
+        let sid = "ses_pending_stale_gate_test";
+        let stale = super::stop_generation() ^ 1;
+        assert!(!super::pending_insert_for(sid, stale));
+        assert!(!super::pending_contains(sid));
     }
 
     #[test]

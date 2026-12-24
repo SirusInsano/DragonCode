@@ -491,8 +491,12 @@ async fn wait_for_session_idle(
     session_id: &str,
     max_ms: u64,
 ) -> bool {
+    let stop_gen = super::stop_generation();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
     loop {
+        if super::stop_changed(stop_gen) {
+            return false;
+        }
         let active = fetch_active_session_map(client, base, auth).await;
         if let Some(ref map) = active
             && map.get(session_id).is_none()
@@ -511,6 +515,10 @@ async fn wait_for_session_idle(
 }
 
 pub(super) async fn clean_trailing_retries(session_id: &str) -> bool {
+    let stop_gen = super::stop_generation();
+    if super::stop_changed(stop_gen) {
+        return false;
+    }
     let (base, pass) = st()
         .lock()
         .map(|g| (g.sidecar_url.clone(), g.sidecar_password.clone()))
@@ -523,6 +531,9 @@ pub(super) async fn clean_trailing_retries(session_id: &str) -> bool {
     let base_url = format!("{base}/api/session/{enc}");
     let auth = pass.map(|p| format!("Basic {}", STANDARD.encode(format!("opencode:{p}"))));
     let idle = wait_for_session_idle(&client, &base, &auth, session_id, 4_000).await;
+    if super::stop_changed(stop_gen) {
+        return false;
+    }
     let mut req = client.get(format!("{base_url}/message?limit=100&order=desc"));
     if let Some(a) = &auth {
         req = req.header("Authorization", a);
@@ -554,6 +565,9 @@ pub(super) async fn clean_trailing_retries(session_id: &str) -> bool {
     }
     let mut staged = false;
     for attempt in 0..3 {
+        if super::stop_changed(stop_gen) {
+            return false;
+        }
         let mut stage_req = client
             .post(format!("{base_url}/revert/stage"))
             .json(&serde_json::json!({ "messageID": target_id, "files": false }));
@@ -677,7 +691,8 @@ async fn is_goal_paused_by_free_limit(
 }
 
 pub(super) async fn resume_session_impl(session_id: String) -> Result<Value, String> {
-    if session_id.is_empty() {
+    let stop_gen = super::stop_generation();
+    if session_id.is_empty() || super::is_stopped() || super::stop_changed(stop_gen) {
         return Ok(Value::Bool(false));
     }
     if let Ok(mut g) = st().lock() {
@@ -686,6 +701,9 @@ pub(super) async fn resume_session_impl(session_id: String) -> Result<Value, Str
         let now = now_ms();
         g.resumed_at
             .retain(|_, at| now - *at < super::RENDERER_QUIET_MS);
+        if super::stop_changed(stop_gen) || super::is_stopped() {
+            return Ok(Value::Bool(false));
+        }
         g.resumed_at.insert(session_id.clone(), now);
     }
     let _ = clean_trailing_retries(&session_id).await;
@@ -693,6 +711,9 @@ pub(super) async fn resume_session_impl(session_id: String) -> Result<Value, Str
     let enc = percent_encode_component(&session_id);
     let mut try_goal_resume = super::load_saved().auto_resume_goal;
     for _ in 0..20 {
+        if super::stop_changed(stop_gen) {
+            return Ok(Value::Bool(false));
+        }
         let (base, pass) = st()
             .lock()
             .map(|g| (g.sidecar_url.clone(), g.sidecar_password.clone()))
@@ -701,6 +722,9 @@ pub(super) async fn resume_session_impl(session_id: String) -> Result<Value, Str
             let auth = pass.map(|p| format!("Basic {}", STANDARD.encode(format!("opencode:{p}"))));
             if try_goal_resume {
                 if is_goal_paused_by_free_limit(&client, &base, &auth, &session_id, &enc).await {
+                    if super::stop_changed(stop_gen) {
+                        return Ok(Value::Bool(false));
+                    }
                     let mut cmd = client
                         .post(format!("{base}/api/session/{enc}/command"))
                         .json(&serde_json::json!({ "name": "goal", "text": "resume" }));
@@ -720,6 +744,9 @@ pub(super) async fn resume_session_impl(session_id: String) -> Result<Value, Str
                 } else {
                     try_goal_resume = false;
                 }
+            }
+            if super::stop_changed(stop_gen) {
+                return Ok(Value::Bool(false));
             }
             let mut req = client
                 .post(format!("{base}/api/session/{enc}/synthetic"))
