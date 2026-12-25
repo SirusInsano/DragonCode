@@ -331,8 +331,10 @@ module.exports = plugin.defineWindow((ctx) => {
     };
 
     const wallpaperValue = Store.Value("infinite.wallpaper.opacity", 0);
+    const WALL_MAX_OPACITY = 60;
     let wallpaperRequest = 0;
-    state.wallOpacity = Math.min(35, Math.max(0, Number(wallpaperValue.Get()) || 0));
+    let wallpaperLoadingPath = "";
+    state.wallOpacity = Math.min(WALL_MAX_OPACITY, Math.max(0, Math.round(Number(wallpaperValue.Get()) || 0)));
     state.wallImage = null;
     state.wallMessage = "";
     require("./wallpaper").wallpaperSlot(ctx, ui, () => {
@@ -348,12 +350,13 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     actions.wallOpacity = (value) => {
-        const next = Math.max(0, Math.min(35, Number(value) || 0));
+        const next = Math.max(0, Math.min(WALL_MAX_OPACITY, Math.round(Number(value) || 0)));
+        if (next === state.wallOpacity) return;
         state.wallOpacity = next;
         wallpaperValue.Set(next);
         if (next <= 0) {
             wallpaperRequest += 1;
-            state.wallMessage = currentLook().bgPath ? "Wallpaper hidden. Pick a strength to show it." : "Wallpaper off.";
+            state.wallMessage = currentLook().bgPath ? "Wallpaper hidden. Drag the slider to show it." : "Wallpaper off.";
         } else if (state.wallImage && state.wallImage.path === currentLook().bgPath) {
             state.wallImage.opacity = next / 100;
             state.wallMessage = "Image loaded";
@@ -367,7 +370,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const path = currentLook().bgPath;
         if (!path || state.wallOpacity <= 0) {
             if (state.wallImage) state.wallImage = null;
-            state.wallMessage = path ? "Wallpaper hidden. Pick a strength to show it." : "Wallpaper off.";
+            state.wallMessage = path ? "Wallpaper hidden. Drag the slider to show it." : "Wallpaper off.";
             changed.Fire();
             return;
         }
@@ -377,7 +380,12 @@ module.exports = plugin.defineWindow((ctx) => {
             changed.Fire();
             return;
         }
+        if (wallpaperLoadingPath === path) {
+            changed.Fire();
+            return;
+        }
         const id = ++wallpaperRequest;
+        wallpaperLoadingPath = path;
         state.wallMessage = "Loading image…";
         changed.Fire();
         try {
@@ -395,6 +403,8 @@ module.exports = plugin.defineWindow((ctx) => {
             if (state.disposed || id !== wallpaperRequest) return;
             state.wallImage = null;
             state.wallMessage = `Preview failed: ${hostLookError(error)}`;
+        } finally {
+            if (wallpaperLoadingPath === path) wallpaperLoadingPath = "";
         }
         changed.Fire();
     };
@@ -418,7 +428,9 @@ module.exports = plugin.defineWindow((ctx) => {
             changed.Fire();
             return;
         }
-        actions.toggleLook({ bgPath });
+        const patch = { bgPath };
+        if (currentLook().bgFit !== "fit") patch.bgFit = "fit";
+        actions.toggleLook(patch);
         if (state.wallOpacity <= 0) {
             state.wallOpacity = 20;
             wallpaperValue.Set(20);

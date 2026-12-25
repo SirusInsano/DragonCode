@@ -66,6 +66,51 @@ function chip(ui, key, label, active, disabled, onPress, help) {
     return glass.glassChip(ui, key, label, active, disabled, onPress, help, _glassLook, _glassState);
 }
 
+function opacitySlider(ui, key, value, max, disabled, onChange) {
+    const g = glass.palette(ui, _glassLook, _glassState);
+    const v = Math.max(0, Math.min(max, Math.round(Number(value) || 0)));
+    const pct = (v / max) * 100;
+    const apply = (ev) => {
+        const fx = ev && Number(ev.fx);
+        if (!Number.isFinite(fx)) return;
+        onChange(Math.round(Math.max(0, Math.min(1, fx)) * max));
+    };
+    return ui.row({ key: key + "-row", w: "full", gap: 12, align: "center" }, [
+        ui.row({
+            key,
+            role: "slider",
+            label: "Wallpaper opacity",
+            help: `${v}% (0-${max}%)`,
+            w: "full",
+            grow: 1,
+            minW: 0,
+            h: 24,
+            gap: 0,
+            align: "center",
+            cursor: disabled ? "not-allowed" : "pointer",
+            opacity: disabled ? 0.5 : 1,
+            disabled: !!disabled,
+            onDrag: disabled ? undefined : apply,
+            onPress: disabled ? undefined : apply,
+        }, [
+            ui.box({ key: key + "-fill", h: 6, radius: 999, fill: g.accent, grow: Math.max(pct, 0.0001), minW: 0 }),
+            ui.box({
+                key: key + "-thumb",
+                w: 16,
+                h: 16,
+                radius: 999,
+                fill: ui.hex("#ffffff"),
+                border: g.accent,
+                borderWidth: 2,
+                shadow: "raised",
+                shrink: false,
+            }),
+            ui.box({ key: key + "-rest", h: 6, radius: 999, fill: g.switchOffFill, grow: Math.max(100 - pct, 0.0001), minW: 0 }),
+        ]),
+        ui.text(`${v}%`, { key: key + "-value", size: 12, weight: "semibold", color: tc(ui, "base"), minW: 38 }),
+    ]);
+}
+
 function checkboxRow(ui, key, label, checked, onChange, disabled) {
     return ui.row(
         { key, w: "full", gap: 10, align: "center" },
@@ -526,16 +571,11 @@ function personalizationPage(view, env) {
                             disabled: !look.bgPath,
                             onPress: () => actions.toggleLook({ bgFit: mode }),
                         }))),
-                    ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, [0, 10, 20, 35].map((n) =>
-                        button(ui, "wall-opacity-" + n, n ? n + "%" : "Off", {
-                            pressed: state.wallOpacity === n,
-                            disabled: !look.bgPath && n !== 0,
-                            onPress: () => actions.wallOpacity(n),
-                        }))),
+                    opacitySlider(ui, "wall-opacity-slider", state.wallOpacity, 60, !look.bgPath, (n) => actions.wallOpacity(n)),
                     ui.text(
                         state.hostLookOk === false
                             ? state.hostLookNote
-                            : state.wallMessage || state.hostLookNote || "Choose an image and set the overlay opacity.",
+                            : state.wallMessage || state.hostLookNote || "Choose an image, then drag the slider to set overlay opacity.",
                         {
                             size: 12,
                             color: state.hostLookOk === false ? tc(ui, "danger") : tc(ui, "weak"),

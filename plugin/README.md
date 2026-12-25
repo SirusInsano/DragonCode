@@ -132,8 +132,9 @@ In **Settings -> Infinite -> Personalize -> Wallpaper · Desktop**, choose a loc
 file (up to 11 MiB) with **Choose image…**. The native file picker saves the path to the shared
 look file (`%APPDATA%\rune-opencode\infinite\infinite-look.json`, stable channel
 `%APPDATA%\rune-opencode.stable\infinite\infinite-look.json`) and turns the Desktop overlay on at
-20%. Use **Off**, **10%**, **20%**, or **35%** to change the overlay strength, **Cover**/**Fit** to
-change scaling, and **Clear** to remove the image and hide the overlay. The overlay is painted
+20%. Drag the opacity slider (0-60%) to change the overlay strength, **Cover**/**Fit** to
+change scaling, and **Clear** to remove the image and hide the overlay. Choosing a new image
+starts on **Fit** so the whole image is visible. The overlay is painted
 above the interface via the `window.overlay` slot, so it works on top of any host theme; keep the
 opacity low so the interface stays readable. The sidecar must support
 `GET /look/wallpaper-data`.
@@ -212,7 +213,7 @@ when the host instruction loader already includes the same file.
 ## Known limits of the plugin API
 
 - Desktop exposes `window.overlay` but no native wallpaper layer. Video and blur require the fork.
-  The plugin's overlay is limited to PNG/JPEG images up to 11 MiB at 0-35% opacity.
+  The plugin's overlay is limited to PNG/JPEG images up to 11 MiB at 0-60% opacity.
 - `Theme` is read-only and there is no global zoom or host-window opacity setter: theme choice,
   zoom percent and native window opacity are stored/summarized rather than applied host-wide.
 - Token totals come from `opencode.db`; the per-IP bucket needs the fork host's SSE usage stream,
