@@ -214,12 +214,21 @@ function Install-Agents {
     if (-not (Test-Path -LiteralPath $source -PathType Container)) { return }
     New-Item -ItemType Directory -Force -Path $target | Out-Null
     $changed = $false
+    $sourceNames = @{}
     foreach ($file in (Get-ChildItem -LiteralPath $source -File -Filter '*.md' -ErrorAction SilentlyContinue)) {
+        $sourceNames[$file.Name] = $true
         $dest = Join-Path $target $file.Name
         $same = (Test-Path -LiteralPath $dest -PathType Leaf) -and
             ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)
         if (-not $same) {
             Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+            $changed = $true
+        }
+    }
+    # The installer owns this agents directory; drop presets removed or renamed in the source.
+    foreach ($stale in (Get-ChildItem -LiteralPath $target -File -Filter '*.md' -ErrorAction SilentlyContinue)) {
+        if (-not $sourceNames.ContainsKey($stale.Name)) {
+            Remove-Item -LiteralPath $stale.FullName -Force
             $changed = $true
         }
     }
@@ -267,6 +276,17 @@ function Register-Plugin {
     }
 }
 
+function Get-FreeTcpPort {
+    $listener = $null
+    try {
+        $listener = New-Object System.Net.Sockets.TcpListener -ArgumentList ([System.Net.IPAddress]::Loopback), 0
+        $listener.Start()
+        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        if ($listener) { $listener.Stop() }
+    }
+}
+
 function Invoke-Smoke {
     Step 'Smoke test: starting sidecar with a temporary state directory'
     $tmp = Join-Path $env:TEMP ('oc-infinite-smoke-' + [guid]::NewGuid().ToString('N'))
@@ -274,10 +294,11 @@ function Invoke-Smoke {
     $oldState = $env:INFINITE_STATE_DIR
     $oldLookDir = $env:INFINITE_HOST_LOOK_DIR
     $oldPort = $env:INFINITE_CONTROL_PORT
+    $port = Get-FreeTcpPort
     $env:INFINITE_STATE_DIR = $tmp
     $env:INFINITE_HOST_LOOK_DIR = $tmp
-    $env:INFINITE_CONTROL_PORT = '18139'
-    $control = 'http://127.0.0.1:18139'
+    $env:INFINITE_CONTROL_PORT = [string]$port
+    $control = "http://127.0.0.1:$port"
     $proc = Start-Process -FilePath (Join-Path $binDir 'infinite-sidecar.exe') -PassThru -WindowStyle Hidden
     try {
         # The sidecar writes control.token before it binds the port; every control call needs it.
@@ -295,7 +316,10 @@ function Invoke-Smoke {
                 if ($status.ok) { break }
             } catch { }
         }
-        if (-not $status -or -not $status.ok) { throw 'sidecar did not answer on 127.0.0.1:18139' }
+        if (-not $status -or -not $status.ok) {
+            $detail = if ($proc.HasExited) { " (sidecar exited with code $($proc.ExitCode))" } else { '' }
+            throw "sidecar did not answer on $control$detail"
+        }
         $tokens = Invoke-RestMethod -Uri "$control/tokens" -Headers $auth -TimeoutSec 5
         $history = Invoke-RestMethod -Uri "$control/history" -Headers $auth -TimeoutSec 5
         $options = Invoke-RestMethod -Uri "$control/options" -Headers $auth -TimeoutSec 5

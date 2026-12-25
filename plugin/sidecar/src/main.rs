@@ -55,11 +55,10 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WALLPAPER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WALLPAPER_DATA_BYTES: u64 = 11 * 1024 * 1024;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     // The gate and the checks own routing. Proxy variables from the shell or from WARP would
     // silently send every check out the same exit and make every candidate look alive.
-    // SAFETY: called before any thread is spawned, so no other thread reads the environment.
+    // SAFETY: called synchronously before the Tokio runtime spawns any worker threads.
     unsafe {
         for key in [
             "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
@@ -67,6 +66,14 @@ async fn main() {
             std::env::remove_var(key);
         }
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
 
     engine_http::host_paths_from_env();
     sync_sidecar_from_service_json();
@@ -211,9 +218,6 @@ struct Request {
     path: String,
     query: String,
     body: Value,
-    host: String,
-    origin: Option<String>,
-    authorization: Option<String>,
 }
 
 fn host_is_loopback(host: &str) -> bool {
@@ -292,7 +296,7 @@ async fn handle(
     state: Arc<engine_http::State>,
     token: Arc<auth::ControlToken>,
 ) -> std::io::Result<()> {
-    let req = match read_request(&mut sock).await {
+    let req = match read_request(&mut sock, &token).await {
         Ok(r) => r,
         Err((0, _)) => return Ok(()),
         Err((status, message)) => {
@@ -300,40 +304,23 @@ async fn handle(
             return Ok(());
         }
     };
-    // Browser pages always attach Origin to cross-origin requests; refusing them and requiring a
-    // loopback Host blocks drive-by pages and DNS rebinding from reaching the control API.
-    if req.origin.is_some() {
-        respond(
-            &mut sock,
-            403,
-            &json!({ "ok": false, "message": "browser origins are not allowed" }),
-        )
-        .await?;
-        return Ok(());
-    }
-    if !host_is_loopback(&req.host) {
-        respond(&mut sock, 403, &json!({ "ok": false, "message": "invalid host" })).await?;
-        return Ok(());
-    }
-    // The token is the only thing that separates this API from every other process on the machine,
-    // so it is checked before the router sees the request. Nothing is unauthenticated, OPTIONS
-    // included: a browser never gets here, and the desktop host sends the header on every call.
-    if !token.authorized(req.authorization.as_deref()) {
-        respond(
-            &mut sock,
-            401,
-            &json!({ "ok": false, "message": "control token required" }),
-        )
-        .await?;
-        return Ok(());
-    }
     if req.method == "OPTIONS" {
         respond(&mut sock, 204, &Value::Null).await?;
         return Ok(());
     }
 
     if req.method == "GET" && req.path == "/look/wallpaper" {
-        let look = host_look::get().ok().unwrap_or(Value::Null);
+        let look = match tokio::task::spawn_blocking(host_look::get).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                respond(&mut sock, e.status(), &json!({ "ok": false, "message": e.message() })).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                respond(&mut sock, 500, &json!({ "ok": false, "message": "look read task failed" })).await?;
+                return Ok(());
+            }
+        };
         let raw_path = look["look"]["bgPath"].as_str().unwrap_or("").trim().to_string();
         if raw_path.is_empty() {
             respond(&mut sock, 404, &json!({ "ok": false, "message": "no wallpaper set" })).await?;
@@ -367,7 +354,17 @@ async fn handle(
     }
 
     if req.method == "GET" && req.path == "/look/wallpaper-data" {
-        let look = host_look::get().ok().unwrap_or(Value::Null);
+        let look = match tokio::task::spawn_blocking(host_look::get).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                respond(&mut sock, e.status(), &json!({ "ok": false, "message": e.message() })).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                respond(&mut sock, 500, &json!({ "ok": false, "message": "look read task failed" })).await?;
+                return Ok(());
+            }
+        };
         let raw_path = look["look"]["bgPath"].as_str().unwrap_or("").trim().to_string();
         if raw_path.is_empty() {
             respond(&mut sock, 404, &json!({ "ok": false, "message": "No wallpaper set." })).await?;
@@ -430,7 +427,10 @@ async fn handle(
     respond(&mut sock, status, &result).await
 }
 
-async fn read_request(sock: &mut TcpStream) -> Result<Request, (u16, &'static str)> {
+async fn read_request(
+    sock: &mut TcpStream,
+    token: &auth::ControlToken,
+) -> Result<Request, (u16, &'static str)> {
     let deadline = Instant::now() + READ_DEADLINE;
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
@@ -510,6 +510,16 @@ async fn read_request(sock: &mut TcpStream) -> Result<Request, (u16, &'static st
             _ => {}
         }
     }
+    // Validate Origin/Host/Bearer token before allocating or parsing any request body.
+    if origin.is_some() {
+        return Err((403, "browser origins are not allowed"));
+    }
+    if !host_is_loopback(&host) {
+        return Err((403, "invalid host"));
+    }
+    if !token.authorized(authorization.as_deref()) {
+        return Err((401, "control token required"));
+    }
     // Both framings at once is a classic smuggling ambiguity; reject rather than pick a winner.
     if chunked && content_length.is_some() {
         return Err((400, "Transfer-Encoding and Content-Length cannot be combined"));
@@ -548,9 +558,6 @@ async fn read_request(sock: &mut TcpStream) -> Result<Request, (u16, &'static st
         path,
         query,
         body,
-        host,
-        origin,
-        authorization,
     })
 }
 

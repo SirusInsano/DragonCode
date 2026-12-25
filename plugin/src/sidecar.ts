@@ -176,7 +176,7 @@ export class Sidecar {
     if (this.stopped) return
     if (await this.healthy()) {
       if (this.stopped) return
-      await this.applyEnv()
+      await this.applyEnv().catch((error) => console.warn("[infinite] initial proxy env sync failed", error))
       return
     }
     if (this.stopped) return
@@ -222,7 +222,7 @@ export class Sidecar {
           killSpawned()
           return
         }
-        await this.applyEnv()
+        await this.applyEnv().catch((error) => console.warn("[infinite] initial proxy env sync failed", error))
         return
       }
       if (this.stopped) {
@@ -297,8 +297,8 @@ export class Sidecar {
     return this.post("/prepare")
   }
 
-  options(): Promise<EngineOptions> {
-    return this.get<EngineOptions>("/options")
+  options(timeoutMs = 180_000): Promise<EngineOptions> {
+    return this.get<EngineOptions>("/options", timeoutMs)
   }
 
   setOptions(next: Partial<EngineOptions>) {
@@ -416,8 +416,8 @@ export class Sidecar {
     return this.post("/providers/deepai-login")
   }
 
-  agentsMd(): Promise<AgentsState> {
-    return this.get<AgentsState>("/agents-md")
+  agentsMd(timeoutMs = 180_000): Promise<AgentsState> {
+    return this.get<AgentsState>("/agents-md", timeoutMs)
   }
 
   setAgentsEnabled(enabled: boolean) {
@@ -513,6 +513,7 @@ export class Sidecar {
           await this.syncEnv()
         } while (this.envPending && !this.stopped)
       } finally {
+        this.envPending = false
         this.envSync = null
       }
     })()
@@ -521,17 +522,34 @@ export class Sidecar {
 
   private async syncEnv(): Promise<void> {
     const epoch = this.envEpoch
-    let env: Record<string, string>
-    try {
-      env = (await this.get<Record<string, string>>("/env", ENV_TIMEOUT_MS)) ?? {}
-    } catch {
-      return
+    const env = await this.get<Record<string, unknown>>("/env", ENV_TIMEOUT_MS)
+    if (this.stopped || epoch !== this.envEpoch) return
+    if (!env || typeof env !== "object" || Array.isArray(env)) {
+      throw new Error("infinite: sidecar /env returned an invalid body")
+    }
+    if (env.ok === false) {
+      const message = typeof env.message === "string" ? `: ${env.message}` : ""
+      throw new Error(`infinite: sidecar /env failed${message}`)
+    }
+    // Validate the whole payload before touching the process environment so a malformed
+    // reply cannot partially apply a stale mix of old and new proxy settings.
+    const desiredByKey = new Map<string, string | undefined>()
+    for (const key of ENV_KEYS) {
+      if (WINDOWS_ENV && key !== key.toUpperCase()) continue
+      const raw = env[key]
+      if (raw === undefined) {
+        desiredByKey.set(key, undefined)
+        continue
+      }
+      if (typeof raw !== "string") {
+        throw new Error(`infinite: sidecar /env returned a non-string value for ${key}`)
+      }
+      desiredByKey.set(key, raw.length > 0 ? raw : undefined)
     }
     if (this.stopped || epoch !== this.envEpoch) return
     for (const key of ENV_KEYS) {
       if (WINDOWS_ENV && key !== key.toUpperCase()) continue
-      const raw = env[key]
-      const desired = typeof raw === "string" && raw.length > 0 ? raw : undefined
+      const desired = desiredByKey.get(key)
       const isNoProxy = key === "NO_PROXY" || key === "no_proxy"
       if (!this.touched.has(key) && desired === undefined && !isNoProxy) continue
       if (!this.baseline.has(key)) this.baseline.set(key, process.env[key])

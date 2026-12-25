@@ -114,6 +114,8 @@ module.exports = plugin.defineWindow((ctx) => {
         },
         theme: { name: "Theme", scheme: "dark" },
         hydrated: false,
+        sidecarInstanceId: "",
+        sidecarOffline: false,
         pollCount: 0,
         disposed: false,
     };
@@ -123,6 +125,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let agentsLoading = false;
     let providersLoading = false;
     let hostLookLoading = false;
+    let sidecarGeneration = 0;
     let busyCount = 0;
     let pollFailures = 0;
     let loadQueue = Promise.resolve();
@@ -326,12 +329,13 @@ module.exports = plugin.defineWindow((ctx) => {
     actions.loadHostLook = async () => {
         if (state.disposed || hostLookLoading) return;
         hostLookLoading = true;
+        const generation = sidecarGeneration;
         const before = JSON.stringify(currentLook());
         let res = null;
         try {
             res = await api.look();
         } catch (error) {
-            if (state.disposed) return;
+            if (state.disposed || generation !== sidecarGeneration) return;
             state.hostLookNote = `Rune look file: ${hostLookError(error)}`;
             state.hostLookOk = false;
             state.hostLookLoaded = false;
@@ -340,7 +344,7 @@ module.exports = plugin.defineWindow((ctx) => {
         } finally {
             hostLookLoading = false;
         }
-        if (state.disposed) return;
+        if (state.disposed || generation !== sidecarGeneration) return;
         const validLook = !!(res && res.look && typeof res.look === "object" && !Array.isArray(res.look));
         if (!res || !res.ok || !validLook) {
             state.hostLookNote = `Rune look file: ${(res && (res.message || (res.ok && "it did not return a look object"))) || "could not read it"}`;
@@ -465,6 +469,24 @@ module.exports = plugin.defineWindow((ctx) => {
         state.pollCount += 1;
         if (res && res.ok) {
             pollFailures = 0;
+            const previousInstance = state.sidecarInstanceId;
+            const nextInstance = typeof res.instanceId === "string" ? res.instanceId : "";
+            const instanceChanged = !!previousInstance && !!nextInstance && nextInstance !== previousInstance;
+            const cameBackOnline = !!previousInstance && state.sidecarOffline;
+            if (instanceChanged || cameBackOnline) {
+                // The sidecar is a new process (or came back after being offline): drop the
+                // per-connection caches so agents, providers and host look rehydrate from it.
+                sidecarGeneration += 1;
+                state.agents = null;
+                state.agentsHydrated = false;
+                state.providers = null;
+                state.hostLookLoaded = false;
+                state.tokens = null;
+                state.history = [];
+                state.hydrated = false;
+            }
+            if (nextInstance) state.sidecarInstanceId = nextInstance;
+            state.sidecarOffline = false;
             state.status = res;
             state.options = res.options || state.options || {};
             if (full || !state.hydrated) {
@@ -481,7 +503,10 @@ module.exports = plugin.defineWindow((ctx) => {
             // A single missed poll can be a restart or a slow answer; keep the last known state
             // briefly instead of flashing the whole UI to "offline", and only clear after three.
             pollFailures += 1;
-            if (pollFailures >= 3) state.status = null;
+            if (pollFailures >= 3) {
+                state.status = null;
+                state.sidecarOffline = true;
+            }
         }
         changed.Fire();
         if (res && res.ok && (full || state.pollCount % EXTRAS_EVERY === 0)) {
@@ -771,6 +796,17 @@ module.exports = plugin.defineWindow((ctx) => {
         state.providersNoteOk = !!ok;
     }
 
+    // The sidecar's provider status is a flat object of boolean flags plus the OmniRoute URL.
+    // Anything else (an `{ ok: false, message }` error body from the sidecar or a proxy) must
+    // never be cached as provider state.
+    function isProviderStatus(res) {
+        return !!res && typeof res === "object" && !Array.isArray(res)
+            && typeof res.deepai === "boolean"
+            && typeof res.deepaiKey === "boolean"
+            && typeof res.omniroute === "boolean"
+            && typeof res.omnirouteKey === "boolean";
+    }
+
     actions.toggleDeepaiManualKey = () => {
         state.deepaiManualKey = !state.deepaiManualKey;
         changed.Fire();
@@ -779,14 +815,23 @@ module.exports = plugin.defineWindow((ctx) => {
     actions.providersLoad = async () => {
         if (providersLoading || state.disposed) return;
         providersLoading = true;
+        const generation = sidecarGeneration;
         try {
             const res = await api.providers().catch(() => null);
-            if (state.disposed) return;
-            if (res) {
-                state.providers = res;
-                if (res.omnirouteUrl) syncEditor("omniUrl", res.omnirouteUrl);
+            if (state.disposed || generation !== sidecarGeneration) return;
+            if (!res || res.ok === false || !isProviderStatus(res)) {
+                const message = (res && typeof res === "object" && res.message)
+                    || (res && res.ok === false ? "Could not load provider settings." : "Providers: unexpected status reply from the sidecar.");
+                // Leave providers null so the next status poll retries instead of caching the error.
+                state.providers = null;
+                setProvidersNote(false, message);
                 changed.Fire();
+                return;
             }
+            state.providers = res;
+            setProvidersNote(true, "");
+            if (res.omnirouteUrl) syncEditor("omniUrl", res.omnirouteUrl);
+            changed.Fire();
         } finally {
             providersLoading = false;
         }
@@ -798,11 +843,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!res) return;
         const ok = res.ok !== false;
         const msg = res.message || (ok ? "Providers ensured." : "Ensure failed.");
-        setProvidersNote(ok, msg);
         state.actionMessage = msg;
         state.actionOk = ok;
         await actions.providersLoad();
         if (state.disposed) return;
+        setProvidersNote(ok, msg);
         toast(msg, ok ? "ok" : "error");
         changed.Fire();
     };
@@ -870,9 +915,10 @@ module.exports = plugin.defineWindow((ctx) => {
     actions.agentsLoad = async (syncEditor) => {
         if (agentsLoading) return;
         agentsLoading = true;
+        const generation = sidecarGeneration;
         try {
             const res = await api.agentsMd().catch(() => null);
-            if (state.disposed || !res) return;
+            if (state.disposed || generation !== sidecarGeneration || !res) return;
             if (res.ok === false) {
                 setAgentsNote(false, res.message || "Could not load AGENTS.md state.");
                 changed.Fire();
@@ -1734,6 +1780,8 @@ module.exports = plugin.defineWindow((ctx) => {
             if (state.disposed) return;
             if (started && started.ok) {
                 pollFailures = 0;
+                state.sidecarInstanceId = typeof started.instanceId === "string" ? started.instanceId : "";
+                state.sidecarOffline = false;
                 state.status = started;
                 state.options = started.options || {};
                 state.hydrated = true;

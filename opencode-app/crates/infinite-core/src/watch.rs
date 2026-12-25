@@ -119,7 +119,7 @@ pub type OnStatusFn = Arc<dyn Fn(StatusEvent) + Send + Sync>;
 
 /// The recovery entry point the watch loop itself uses, kept so a caller that saw the limit event on
 /// its own feed can hand it over instead of rotating on its own.
-static LIMIT_TRIGGER: OnceLock<Arc<dyn Fn(String, String, bool) + Send + Sync>> = OnceLock::new();
+static LIMIT_TRIGGER: OnceLock<Arc<dyn Fn(String, String, bool, u64, u64) + Send + Sync>> = OnceLock::new();
 /// Notified with the rotation result when the watch loop recovers a waiting chat, so the control
 /// API can settle the open limit event and record the exit that answered.
 static LIMIT_RECOVERED: OnceLock<Arc<dyn Fn(&Value) + Send + Sync>> = OnceLock::new();
@@ -137,6 +137,7 @@ pub fn set_limit_recovery_hook(hook: Arc<dyn Fn(&Value) + Send + Sync>) {
 /// Returns false when no watch loop is running, so the caller can fall back to rotating itself.
 pub fn request_limit_recovery(session_id: &str) -> bool {
     let stop_gen = stop_generation();
+    let cancel_at = rotate_cancel_token();
     if session_id.is_empty() || stop_changed(stop_gen) || is_stopped() {
         return false;
     }
@@ -151,7 +152,7 @@ pub fn request_limit_recovery(session_id: &str) -> bool {
     }
     // `true` for `from_stream`: the caller saw the event on the sidecar's own stream, so the quiet
     // window that only guards the renderer's duplicate deliveries must not block it.
-    trigger("limit reached".into(), session_id.to_string(), true);
+    trigger("limit reached".into(), session_id.to_string(), true, stop_gen, cancel_at);
     true
 }
 
@@ -261,10 +262,21 @@ fn update_watch_state<T>(
 /// character, and `String::from_utf8_lossy` on the chunk replaced that half with U+FFFD. The block
 /// that followed was then invalid JSON, `limit_session` returned nothing for it, and the free limit
 /// was never acted on â€” silently, since nothing is logged for a block that does not parse.
-fn take_block(buffer: &mut Vec<u8>) -> Option<String> {
-    let idx = buffer.windows(2).position(|w| w == b"\n\n")?;
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Takes the next `\n\n`-terminated block out of `buffer` as text, advancing `search_from` so
+/// scanning stays O(n) over large streams instead of re-scanning from byte 0 on every chunk.
+fn take_block(buffer: &mut Vec<u8>, search_from: &mut usize) -> Option<String> {
+    let start = (*search_from).min(buffer.len()).saturating_sub(1);
+    let rel = buffer[start..].windows(2).position(|w| w == b"\n\n");
+    let Some(rel_idx) = rel else {
+        *search_from = buffer.len();
+        return None;
+    };
+    let idx = start + rel_idx;
     let block = String::from_utf8_lossy(&buffer[..idx]).into_owned();
     buffer.drain(..idx + 2);
+    *search_from = 0;
     Some(block)
 }
 
@@ -433,10 +445,10 @@ fn active_client() -> Option<&'static reqwest::Client> {
 
 async fn fetch_active_sessions(
     sidecar_url: &(dyn Fn() -> Option<(String, Option<String>)> + Send + Sync),
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let (Some(client), Some((base, pass))) = (active_client(), sidecar_url()) else {
-        return Vec::new();
+        return None;
     };
     let url = format!("{}/api/session/active", base.trim_end_matches('/'));
     let mut req = client.get(&url);
@@ -446,35 +458,36 @@ async fn fetch_active_sessions(
             format!("Basic {}", STANDARD.encode(format!("opencode:{p}"))),
         );
     }
-    let Ok(resp) = req.send().await else {
-        return Vec::new();
-    };
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
-        return Vec::new();
+        return None;
     }
     resp.json::<Value>()
         .await
         .ok()
         .map(|b| parse_active_session_ids(&b))
-        .unwrap_or_default()
 }
 
 /// Returns non-probe, non-limit-retry active sessions from the given `(base_url, password)`.
+/// Fail closed: query errors leave the caller unaware of whether chats are running, so callers
+/// that guard rotation should prefer `current_blocking_sessions`.
 pub async fn blocking_sessions_for(endpoint: Option<(String, Option<String>)>) -> Vec<String> {
     let Some(ep) = endpoint else {
         return Vec::new();
     };
-    let active = fetch_active_sessions(&move || Some(ep.clone())).await;
+    let Some(active) = fetch_active_sessions(&move || Some(ep.clone())).await else {
+        return vec!["<unknown-active-session>".into()];
+    };
     let retrying = snapshot_limit_retry_sessions();
     blocking_active_sessions(&active, pending_contains, &retrying)
 }
 
 async fn current_blocking_sessions(
     sidecar_url: &(dyn Fn() -> Option<(String, Option<String>)> + Send + Sync),
-) -> Vec<String> {
-    let active = fetch_active_sessions(sidecar_url).await;
+) -> Option<Vec<String>> {
+    let active = fetch_active_sessions(sidecar_url).await?;
     let retrying = snapshot_limit_retry_sessions();
-    blocking_active_sessions(&active, pending_contains, &retrying)
+    Some(blocking_active_sessions(&active, pending_contains, &retrying))
 }
 
 /// Waits until all other active (non-probe, non-free-limit-waiting) sessions finish their turn
@@ -486,7 +499,7 @@ async fn wait_for_other_sessions(
     cancel_at: u64,
     abort_if_pending_empty: bool,
 ) -> bool {
-    let mut last_count: Option<usize> = None;
+    let mut last_count: Option<Option<usize>> = None;
     loop {
         if rotation_cancelled(cancel_at) || is_stopped() || !rotation_route_available() {
             return false;
@@ -498,12 +511,30 @@ async fn wait_for_other_sessions(
         if rotation_cancelled(cancel_at) || is_stopped() {
             return false;
         }
+        let Some(blocking) = blocking else {
+            // Fail closed on transient active-session lookup errors: never rotate blind while
+            // another chat may still be streaming.
+            if last_count != Some(None) {
+                last_count = Some(None);
+                let msg = "Free limit reached; waiting to confirm active sessions finished before changing IP…".to_string();
+                let _ = auto_status(msg.clone(), None, None);
+                on_update(StatusEvent {
+                    rotating: false,
+                    recovering: Some(true),
+                    message: msg,
+                    ..Default::default()
+                });
+            }
+            let notified = active_changed().notified();
+            let _ = tokio::time::timeout(Duration::from_millis(1_000), notified).await;
+            continue;
+        };
         if blocking.is_empty() {
             return true;
         }
         let count = blocking.len();
-        if last_count != Some(count) {
-            last_count = Some(count);
+        if last_count != Some(Some(count)) {
+            last_count = Some(Some(count));
             let word = if count == 1 { "session" } else { "sessions" };
             let msg = format!(
                 "Free limit reached; waiting for {count} active {word} to finish before changing IPâ€¦"
@@ -551,30 +582,37 @@ pub fn start_background_watch(
     let restart_clone = Arc::clone(&restart_sidecar);
     let update_clone = Arc::clone(&on_update);
 
-    let trigger_rotate = Arc::new(move |why: String, session_id: String, from_stream: bool| {
-        let rt = runtime();
-        let sc = Arc::clone(&sidecar_clone);
-        let rst = Arc::clone(&restart_clone);
-        let upd = Arc::clone(&update_clone);
-        let cmd_fn = Arc::clone(&command_cli);
-        let stop_gen = stop_generation();
-        let cancel_at = rotate_cancel_token();
-        rt.spawn(async move {
-            trigger_rotate_async(
-                why,
-                session_id,
-                from_stream,
-                sc,
-                rst,
-                upd,
-                cmd_fn,
-                stop_gen,
-                cancel_at,
-            )
-            .await;
-        });
-    });
-    let trigger_shared: Arc<dyn Fn(String, String, bool) + Send + Sync> = trigger_rotate.clone();
+    let trigger_rotate = Arc::new(
+        move |why: String, session_id: String, from_stream: bool, stop_gen: u64, cancel_at: u64| {
+            if stop_changed(stop_gen) || rotation_cancelled(cancel_at) {
+                return;
+            }
+            let rt = runtime();
+            let sc = Arc::clone(&sidecar_clone);
+            let rst = Arc::clone(&restart_clone);
+            let upd = Arc::clone(&update_clone);
+            let cmd_fn = Arc::clone(&command_cli);
+            rt.spawn(async move {
+                if stop_changed(stop_gen) || rotation_cancelled(cancel_at) {
+                    return;
+                }
+                trigger_rotate_async(
+                    why,
+                    session_id,
+                    from_stream,
+                    sc,
+                    rst,
+                    upd,
+                    cmd_fn,
+                    stop_gen,
+                    cancel_at,
+                )
+                .await;
+            });
+        },
+    );
+    let trigger_shared: Arc<dyn Fn(String, String, bool, u64, u64) + Send + Sync> =
+        trigger_rotate.clone();
     let _ = LIMIT_TRIGGER.set(trigger_shared);
 
     // Adaptive IP + TTL watchdog: 5 s checks for 60 s after any rotation, 15 s otherwise.
@@ -623,7 +661,13 @@ pub fn start_background_watch(
             }
             fails = 0;
             if auto {
-                trig_wd("connection lost".into(), String::new(), false);
+                trig_wd(
+                    "connection lost".into(),
+                    String::new(),
+                    false,
+                    stop_gen,
+                    rotate_cancel_token(),
+                );
             } else if !stop_changed(stop_gen) {
                 let cancel_at = rotate_cancel_token();
                 if let Some(epoch) = lock(Some("proxy watchdog".into()), Some(now_ms()))
@@ -708,9 +752,14 @@ pub fn start_background_watch(
                         flush_tokens();
                     }
                     let mut buffer: Vec<u8> = Vec::new();
+                    let mut search_from: usize = 0;
                     while let Ok(Some(chunk)) = resp.chunk().await {
+                        if buffer.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+                            eprintln!("[infinite] SSE buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes; reconnecting");
+                            break;
+                        }
                         buffer.extend_from_slice(&chunk);
-                        while let Some(block) = take_block(&mut buffer) {
+                        while let Some(block) = take_block(&mut buffer, &mut search_from) {
                             let meta = sse_event_meta(&block);
                             if let Some((ref ty, Some(ref ev_sid))) = meta {
                                 if matches!(
@@ -733,6 +782,7 @@ pub fn start_background_watch(
                                 // rotation; late limit events from an in-flight turn must not
                                 // re-arm the queue after the user stopped.
                                 let stop_gen = stop_generation();
+                                let cancel_at = rotate_cancel_token();
                                 if !stop_changed(stop_gen)
                                     && mark_limit_waiting_session_gated(&sid, stop_gen)
                                 {
@@ -740,7 +790,7 @@ pub fn start_background_watch(
                                     // failure, so this is the only place that marks the limit session
                                     // as waiting; without it the session counts as an active blocker
                                     // of its own rotation.
-                                    trig_sse("limit reached".into(), sid, true);
+                                    trig_sse("limit reached".into(), sid, true, stop_gen, cancel_at);
                                 }
                             } else if limit_retry(block.clone()).ok().and_then(|v| v.as_bool()) == Some(true)
                             {
@@ -820,7 +870,10 @@ pub fn start_background_watch(
                                                 }
                                                 return;
                                             };
-                                            if current_blocking_sessions(sc_swap.as_ref()).await.is_empty() {
+                                            if matches!(
+                                                current_blocking_sessions(sc_swap.as_ref()).await,
+                                                Some(ref b) if b.is_empty()
+                                            ) {
                                                 break epoch;
                                             }
                                             let _ = unlock_epoch(epoch);
@@ -1338,7 +1391,9 @@ async fn trigger_rotate_async(
             }
             return;
         }
-        if !is_limit_reason(&why) || current_blocking_sessions(sidecar_url.as_ref()).await.is_empty() {
+        if !is_limit_reason(&why)
+            || matches!(current_blocking_sessions(sidecar_url.as_ref()).await, Some(ref b) if b.is_empty())
+        {
             break epoch;
         }
         let _ = unlock_epoch(epoch);
@@ -1630,13 +1685,14 @@ mod tests {
         let split = event.iter().position(|b| *b == 0xC3).expect("Ã± is there") + 1;
         let mut buffer = Vec::new();
 
+        let mut search_from = 0usize;
         buffer.extend_from_slice(&event[..split]);
-        assert!(take_block(&mut buffer).is_none(), "no terminator yet");
+        assert!(take_block(&mut buffer, &mut search_from).is_none(), "no terminator yet");
 
         buffer.extend_from_slice(&event[split..]);
-        let block = take_block(&mut buffer).expect("the block is complete now");
+        let block = take_block(&mut buffer, &mut search_from).expect("the block is complete now");
         assert_eq!(block, "data: {\"t\":\"Ã±\"}");
-        assert!(take_block(&mut buffer).is_none(), "buffer drained");
+        assert!(take_block(&mut buffer, &mut search_from).is_none(), "buffer drained");
     }
 
     #[test]

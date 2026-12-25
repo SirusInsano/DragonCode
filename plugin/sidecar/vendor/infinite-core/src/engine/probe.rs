@@ -125,7 +125,9 @@ pub(super) async fn probe_ip_impl(
         return probe_cli(command, m, cancel_at).await;
     };
 
-    let client = sidecar_client(15)?;
+    let stop_gen = super::stop_generation();
+    let client = sidecar_client(5)?;
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let auth = pass.map(|p| format!("Basic {}", STANDARD.encode(format!("opencode:{p}"))));
     let mut parts = m.splitn(2, '/');
     let model_obj = match (parts.next(), parts.next()) {
@@ -134,6 +136,9 @@ pub(super) async fn probe_ip_impl(
         }
         _ => Value::Null,
     };
+    if is_cancelled(cancel_at) || super::stop_changed(stop_gen) {
+        return Ok("stopped".into());
+    }
 
     let mut create_req = client
         .post(format!("{base}/api/session"))
@@ -160,6 +165,9 @@ pub(super) async fn probe_ip_impl(
     let enc_id = percent_encode_component(&id);
 
     let outcome: String = async {
+        if is_cancelled(cancel_at) || super::stop_changed(stop_gen) {
+            return "stopped".to_string();
+        }
         let mut sent_req = client
             .post(format!("{base}/api/session/{enc_id}/prompt"))
             .json(&serde_json::json!({ "text": "Reply with exactly the word: pong" }));
@@ -172,9 +180,14 @@ pub(super) async fn probe_ip_impl(
         if !sent_res.status().is_success() {
             return "failed".to_string();
         }
-        for _ in 0..80 {
-            if cancellable_sleep(Duration::from_millis(500), cancel_at).await {
+        while tokio::time::Instant::now() < probe_deadline {
+            if cancellable_sleep(Duration::from_millis(500), cancel_at).await
+                || super::stop_changed(stop_gen)
+            {
                 return "stopped".to_string();
+            }
+            if tokio::time::Instant::now() >= probe_deadline {
+                break;
             }
             let mut msg_req = client.get(format!("{base}/api/session/{enc_id}/message"));
             if let Some(a) = &auth {
@@ -183,6 +196,9 @@ pub(super) async fn probe_ip_impl(
             let Ok(msg_res) = msg_req.send().await else {
                 continue;
             };
+            if is_cancelled(cancel_at) || super::stop_changed(stop_gen) {
+                return "stopped".to_string();
+            }
             if !msg_res.status().is_success() {
                 continue;
             }
@@ -264,6 +280,9 @@ pub(super) async fn probe_ip_impl(
     }
     if let Ok(mut g) = st().lock() {
         g.probing.remove(&id);
+        if !del_ok {
+            g.probes_cleaned = false;
+        }
         // The prompt's own free-limit event can land after this point. Keep the id blocked for a
         // while so the watcher does not queue a session that is already gone for a resume.
         let done = now_ms();
@@ -330,12 +349,22 @@ async fn probe_cli(
         fn drain<R: std::io::Read + Send + 'static>(
             pipe: Option<R>,
         ) -> Option<std::thread::JoinHandle<String>> {
+            const MAX_BYTES: usize = 2 * 1024 * 1024;
             pipe.map(|mut p| {
                 std::thread::spawn(move || {
                     use std::io::Read as _;
-                    let mut buf = String::new();
-                    let _ = p.read_to_string(&mut buf);
-                    buf
+                    let mut kept = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    while let Ok(n) = p.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        let room = MAX_BYTES.saturating_sub(kept.len());
+                        if room > 0 {
+                            kept.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                    String::from_utf8_lossy(&kept).into_owned()
                 })
             })
         }
@@ -387,6 +416,10 @@ async fn probe_cli(
 }
 
 pub(super) async fn cleanup_probe_sessions_impl() -> Result<f64, String> {
+    let stop_gen = super::stop_generation();
+    if super::stop_changed(stop_gen) {
+        return Ok(0.0);
+    }
     let (cleaned, base, pass, probing) = {
         let g = st().lock().map_err(|e| e.to_string())?;
         (
@@ -417,6 +450,9 @@ pub(super) async fn cleanup_probe_sessions_impl() -> Result<f64, String> {
     }
     let mut seen = HashMap::<String, Value>::new();
     while let Some(res_opt) = list_futs.next().await {
+        if super::stop_changed(stop_gen) {
+            return Ok(0.0);
+        }
         if let Some(r) = res_opt
             && r.status().is_success()
             && let Ok(body) = r.json::<Value>().await
@@ -432,10 +468,16 @@ pub(super) async fn cleanup_probe_sessions_impl() -> Result<f64, String> {
     let mut removed = 0.0;
     let mut failed = false;
     for (id, item) in seen {
+        if super::stop_changed(stop_gen) {
+            return Ok(removed);
+        }
         if is_probe_session(&id, item["title"].as_str()) && !probing.contains(&id) {
             let enc = percent_encode_component(&id);
             let mut gone = false;
             for attempt in 0..3 {
+                if super::stop_changed(stop_gen) {
+                    return Ok(removed);
+                }
                 if attempt > 0 {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -459,7 +501,7 @@ pub(super) async fn cleanup_probe_sessions_impl() -> Result<f64, String> {
         }
     }
     // A pass that left something behind is not "cleaned": the next one retries instead of skipping.
-    if !failed && let Ok(mut g) = st().lock() {
+    if !failed && !super::stop_changed(stop_gen) && let Ok(mut g) = st().lock() {
         g.probes_cleaned = true;
     }
     Ok(removed)
@@ -510,7 +552,7 @@ async fn wait_for_session_idle(
     }
     match fetch_active_session_map(client, base, auth).await {
         Some(map) => map.get(session_id).is_none(),
-        None => true,
+        None => false,
     }
 }
 
@@ -598,6 +640,9 @@ pub(super) async fn clean_trailing_retries(session_id: &str) -> bool {
         }
     }
     if !staged {
+        return false;
+    }
+    if super::stop_changed(stop_gen) || super::is_stopped() {
         return false;
     }
     let mut commit_req = client
@@ -732,7 +777,12 @@ pub(super) async fn resume_session_impl(session_id: String) -> Result<Value, Str
                         cmd = cmd.header("Authorization", a);
                     }
                     match cmd.send().await {
-                        Ok(r) if r.status().is_success() => return Ok(Value::Bool(true)),
+                        Ok(r) if r.status().is_success() => {
+                            if super::stop_changed(stop_gen) || super::is_stopped() {
+                                return Ok(Value::Bool(false));
+                            }
+                            return Ok(Value::Bool(true));
+                        }
                         Ok(r) if r.status().as_u16() < 500 => {
                             try_goal_resume = false;
                         }
@@ -755,6 +805,9 @@ pub(super) async fn resume_session_impl(session_id: String) -> Result<Value, Str
                 req = req.header("Authorization", a);
             }
             if let Some(r) = req.send().await.ok() {
+                if super::stop_changed(stop_gen) || super::is_stopped() {
+                    return Ok(Value::Bool(false));
+                }
                 if r.status().is_success() {
                     return Ok(Value::Bool(true));
                 }

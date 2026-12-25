@@ -148,6 +148,8 @@ function parseSignIn(value: unknown): SignIn | undefined {
   return { api_key: raw.api_key, ...(raw.username !== undefined ? { username: raw.username } : {}) }
 }
 
+const MAX_CHECKIN_SECONDS = 86_400
+
 function parseCheckIn(value: unknown): { nonce: string; seconds: number } | undefined {
   if (!value || typeof value !== "object") return undefined
   const raw = (value as { check_in?: unknown }).check_in
@@ -155,7 +157,7 @@ function parseCheckIn(value: unknown): { nonce: string; seconds: number } | unde
   const checkIn = raw as { nonce?: unknown; seconds?: unknown }
   if (typeof checkIn.nonce !== "string" || !/^[0-9a-f]{32}$/.test(checkIn.nonce)) return undefined
   if (typeof checkIn.seconds !== "number" || !Number.isFinite(checkIn.seconds) || checkIn.seconds <= 0) return undefined
-  return { nonce: checkIn.nonce, seconds: checkIn.seconds }
+  return { nonce: checkIn.nonce, seconds: Math.min(checkIn.seconds, MAX_CHECKIN_SECONDS) }
 }
 
 type OAuthAuthorization = {
@@ -170,7 +172,7 @@ export async function setupDeepAI(
 ): Promise<() => void> {
   const storage = ctx.storage as unknown as StorageLike
   const saved = parseCatalog(await storage.get(catalogKey).catch(() => undefined))
-  const catalog: { current: Catalog } = { current: saved ?? { models: [] } }
+  const catalog: { current: Catalog; owner?: string } = { current: saved ?? { models: [] }, owner: undefined }
   const savedLane = await storage.get(laneStorageKey).catch(() => undefined)
   const initialLane =
     isNumericLane(savedLane) && Number(savedLane) >= Number(DEFAULT_LANE) ? savedLane : DEFAULT_LANE
@@ -208,7 +210,7 @@ export async function setupDeepAI(
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
       })
       await response.body?.cancel().catch(() => {})
-      return response.status !== 426 && response.status < 500 && response.status !== 404 && response.status !== 400
+      return response.status === 200 || response.status === 401
     } catch {
       return false
     }
@@ -270,13 +272,28 @@ export async function setupDeepAI(
     return gate
   }
 
+  const clearCatalog = async (): Promise<void> => {
+    catalog.owner = undefined
+    if (catalog.current.models.length === 0) return
+    catalog.current = { models: [] }
+    await storage.set(catalogKey, catalog.current).catch(() => {})
+    if (controller.signal.aborted) return
+    await ctx.provider.reload().catch(() => {})
+  }
+
   // The catalog follows the signed-in account: fetched at startup and again whenever that account switches.
   const refresh = async (): Promise<void> => {
     if (controller.signal.aborted) return
     const { connection, credential } = await activeCredential(ctx, integrationID)
     if (controller.signal.aborted) return
-    if (!connection || credential?.type !== "oauth" || credential.methodID !== methodID) return
+    if (!connection || credential?.type !== "oauth" || credential.methodID !== methodID) {
+      await clearCatalog()
+      return
+    }
     const access = credential.access
+    if (catalog.owner && catalog.owner !== access) {
+      await clearCatalog()
+    }
     const fetchModels = () =>
       fetch(`${MODEL_BASE}/models`, {
         headers: { accept: "application/json", ...laneHeaders(lane.current), "api-key": access },
@@ -304,8 +321,12 @@ export async function setupDeepAI(
       return
     }
     const body = parseCatalog(await response.json().catch(() => undefined))
-    if (!body || body.models.length === 0 || JSON.stringify(body) === JSON.stringify(catalog.current)) return
+    if (!body || body.models.length === 0) return
     if (controller.signal.aborted) return
+    // Discard stale responses if the user switched accounts while `/models` was in flight.
+    if ((await currentApiKey()) !== access || controller.signal.aborted) return
+    catalog.owner = access
+    if (JSON.stringify(body) === JSON.stringify(catalog.current)) return
     catalog.current = body
     await storage.set(catalogKey, body).catch(() => {})
     if (controller.signal.aborted) return
@@ -369,6 +390,7 @@ export async function setupDeepAI(
     }
     const value = parseCheckIn(await response.json().catch(() => undefined))
     if (!value || controller.signal.aborted) return
+    if ((await currentApiKey()) !== apiKey || controller.signal.aborted) return
     checkIn.nonce = value.nonce
     checkIn.seconds = value.seconds
     checkIn.at = Date.now()
@@ -394,8 +416,9 @@ export async function setupDeepAI(
       // A failed /theos is fine - it just means no header this round.
       await refreshCheckIn().catch(() => {})
       if (controller.signal.aborted) break
-      // Refresh at half the lifetime DeepAI gave, never faster than once a minute.
-      await sleep(Math.max(60_000, (checkIn.seconds * 1000) / 2))
+      // Refresh at half the lifetime DeepAI gave, never faster than once a minute and bounded below 2^31-1 ms.
+      const delayMs = Math.min(MAX_CHECKIN_SECONDS * 1000, Math.max(60_000, (checkIn.seconds * 1000) / 2))
+      await sleep(delayMs)
     }
   })()
 
@@ -408,6 +431,10 @@ export async function setupDeepAI(
       })) {
         const event = raw as { data?: { integrationID?: string } }
         if (event.data?.integrationID !== integrationID) continue
+        checkIn.nonce = undefined
+        checkIn.at = 0
+        await clearCatalog()
+        void refreshCheckIn().catch(() => {})
         await safeRefresh()
       }
     } catch {
@@ -452,7 +479,8 @@ export async function setupDeepAI(
           response
             .writeHead(failure ? 400 : 200, { "Content-Type": "text/html" })
             .end(failure ? pageError(failure, { provider: "DeepAI" }) : pageSuccess({ provider: "DeepAI" }))
-          finish(failure ? new Error(failure) : (value ?? ""))
+          if (failure) return
+          finish(value ?? "")
         })
         servers.add(server)
         const close = () => {

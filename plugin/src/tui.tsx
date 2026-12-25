@@ -97,7 +97,11 @@ async function request<T>(route: string, init?: RequestInit, timeoutMs = 1500): 
   }
 }
 
-const getStatus = () => request<Status>("/status", undefined, 1200)
+const getStatus = async (): Promise<Status | null> => {
+  const res = await request<Status & { ok?: unknown }>("/status", undefined, 1200)
+  if (!res || res.ok === false || typeof res.mode !== "string") return null
+  return res
+}
 const post = <T = Record<string, unknown>>(route: string, timeoutMs = 300_000) =>
   request<T>(route, { method: "POST" }, timeoutMs)
 

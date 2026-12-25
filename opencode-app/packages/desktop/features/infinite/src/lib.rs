@@ -426,6 +426,11 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
         changed = true;
         let st = host.infinite_mut();
         match msg {
+            worker::WorkerMsg::Booted { generation, .. }
+                if generation != worker::action_gen() || worker::cut_since(generation) =>
+            {
+                // A Stop or mode cut happened during boot; never overwrite post-cut state.
+            }
             worker::WorkerMsg::Booted {
                 mode,
                 auto_route,
@@ -449,6 +454,7 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                 token_stats,
                 look,
                 history,
+                generation: _,
             } => {
                 st.busy = false;
                 st.selected = if auto_route { "AUTO".into() } else { mode.clone() };
@@ -499,14 +505,10 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                     st.rotation_budget = 0;
                 }
             }
-            worker::WorkerMsg::ModeResult { generation, selected, mode, ip, .. }
+            worker::WorkerMsg::ModeResult { generation, .. }
                 if generation != worker::action_gen() =>
             {
-                st.selected = selected;
-                st.mode = mode;
-                if !ip.is_empty() {
-                    st.current_ip = ip;
-                }
+                // Superseded by a newer action or Stop; leave display fields untouched.
             }
             worker::WorkerMsg::ModeResult {
                 selected,
@@ -561,28 +563,57 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                 message,
                 ip,
                 mode,
-                manual,
+                source,
+                generation,
             } => {
-                // The probe is over, whatever it found: the gate above can start the next one now.
-                st.ip_checking = false;
-                // The poll reports on the connection, not on whatever action the person started
-                // while it ran: clearing `busy` here ended a mode switch with the check's status.
-                if manual {
-                    st.busy = false;
-                    st.status_ok = Some(ok);
-                    if !message.is_empty() {
-                        st.status_message = message;
+                if source == worker::CheckSource::Poll {
+                    st.ip_checking = false;
+                }
+                if generation != worker::action_gen() && source != worker::CheckSource::Poll {
+                    continue;
+                }
+                match source {
+                    worker::CheckSource::Manual => {
+                        st.busy = false;
+                        st.status_ok = Some(ok);
+                        if !message.is_empty() {
+                            st.status_message = message;
+                        }
+                        st.mode = mode;
+                        if !ip.is_empty() {
+                            st.current_ip = ip;
+                        }
                     }
-                } else if !st.busy && !st.recovering {
-                    st.status_ok = Some(ok);
-                    if !message.is_empty() {
-                        st.status_message = message;
+                    worker::CheckSource::Stop => {
+                        if !st.busy {
+                            st.status_ok = Some(ok);
+                            if !message.is_empty() {
+                                st.status_message = message;
+                            }
+                            st.mode = mode;
+                            if !ip.is_empty() {
+                                st.current_ip = ip;
+                            }
+                        }
+                    }
+                    worker::CheckSource::Poll => {
+                        if !st.busy && !st.recovering {
+                            st.status_ok = Some(ok);
+                            if !message.is_empty() {
+                                st.status_message = message;
+                            }
+                            st.mode = mode;
+                            if !ip.is_empty() {
+                                st.current_ip = ip;
+                            }
+                        }
                     }
                 }
-                st.mode = mode;
-                if !ip.is_empty() {
-                    st.current_ip = ip;
-                }
+            }
+            worker::WorkerMsg::OptionsSaved { generation, .. }
+                if generation != worker::action_gen() =>
+            {
+                // Superseded by Stop or a newer action.
             }
             worker::WorkerMsg::OptionsSaved {
                 auto_rotate,
@@ -600,8 +631,12 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                 message,
                 ok,
                 toggle,
+                generation: _,
+                keep_busy,
             } => {
-                st.busy = false;
+                if !keep_busy {
+                    st.busy = false;
+                }
                 st.auto_rotate = auto_rotate;
                 st.warp_engine = warp_engine;
                 st.warp_stable = warp_stable;
@@ -609,7 +644,13 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                 st.auto_resume_goal = auto_resume_goal;
                 st.burned_count = burned;
                 // A save says nothing about the connection: the dot keeps what the last check found.
-                st.status_message = if ok { message } else { "Failed saving settings".into() };
+                st.status_message = if ok {
+                    message
+                } else if !message.is_empty() {
+                    message
+                } else {
+                    "Failed saving settings".into()
+                };
                 // A toggle saved only its flag: the text boxes keep what is being typed.
                 if toggle {
                     continue;
@@ -641,7 +682,17 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                     st.status_message = m;
                 }
             }
-            worker::WorkerMsg::ProxyListFetched { ok, appended, message } => {
+            worker::WorkerMsg::ProxyListFetched { generation, .. }
+                if generation != worker::action_gen() =>
+            {
+                // Superseded by Stop or a newer action.
+            }
+            worker::WorkerMsg::ProxyListFetched {
+                ok,
+                appended,
+                message,
+                generation: _,
+            } => {
                 st.busy = false;
                 if ok && !appended.trim().is_empty() {
                     let cur = st.proxy_input.text.trim();
@@ -687,6 +738,11 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
             worker::WorkerMsg::TokensRefreshed(stats) => {
                 st.token_stats = stats;
             }
+            worker::WorkerMsg::WatchStatus { stop_gen, .. }
+                if stop_gen < infinite_core::engine::stop_generation() =>
+            {
+                // Queued before a Stop; never re-stick rotating/recovering.
+            }
             worker::WorkerMsg::WatchStatus {
                 rotating,
                 recovering,
@@ -695,6 +751,7 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                 forever,
                 message,
                 ip,
+                stop_gen: _,
             } => {
                 st.bg_rotating = rotating;
                 if let Some(a) = attempt {
@@ -708,14 +765,11 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
                     if rec {
                         st.recovering = true;
                     } else if !rotating {
-                        // The rotation this banner describes is over, so the banner is stale even
-                        // when an unrelated action happens to hold `busy`: dropping it there left
-                        // "changing the IP…" up until the next recovery, with the IP already new.
                         st.recovering = false;
                         st.recovering_session = None;
                     }
                 }
-                if !message.is_empty() {
+                if !message.is_empty() && (!st.busy || st.recovering) {
                     st.status_message = message.clone();
                     if st.recovering {
                         st.recovery_message = message;
@@ -1248,6 +1302,9 @@ pub fn fetch_proxy_url(host: &mut dyn InfiniteHost) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_proxy_file(host: &mut dyn InfiniteHost, path: &std::path::Path) {
     let st = host.infinite_mut();
+    if st.busy {
+        return;
+    }
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let trimmed = text.trim();
@@ -1386,22 +1443,23 @@ pub fn restore_defaults_now(host: &mut dyn InfiniteHost) {
     st.rotate_forever_note = None;
     st.auto_resume_goal = false;
     st.auto_resume_goal_note = None;
-    st.look.bg_path.clear();
-    st.look.text_color.clear();
-    st.look.composer_color.clear();
-    st.look.composer_border.clear();
-    st.look.recovery_color.clear();
-    st.text_color_input = TextEdit::new("");
-    st.composer_color_input = TextEdit::new("");
-    st.composer_border_input = TextEdit::new("");
-    st.recovery_color_input = TextEdit::new("");
-    st.bg_image = None;
-    st.bg_video = None;
-    st.reset_note = Some((
-        true,
-        "Defaults restored: free proxy list, Auto-rotate on, no background, theme colors.".into(),
-    ));
-    worker::save_look(&st.look);
+    let look = LookSettings {
+        modal_w: st.look.modal_w,
+        modal_h: st.look.modal_h,
+        show_all_modes: st.look.show_all_modes,
+        verbose_status: st.look.verbose_status,
+        win_dictation: st.look.win_dictation,
+        ..LookSettings::default()
+    };
+    let save_err = worker::save_look_checked(&look).err();
+    apply_look(st, look, waker.clone());
+    st.reset_note = Some(match save_err {
+        None => (
+            true,
+            "Defaults restored: free proxy list, Auto-rotate on, no background, theme colors.".into(),
+        ),
+        Some(e) => (false, format!("Could not persist default look: {e}")),
+    });
     worker::spawn_restore_defaults(st.tx.clone(), waker);
 }
 
@@ -1409,6 +1467,9 @@ pub fn restore_defaults_now(host: &mut dyn InfiniteHost) {
 pub fn load_background_file(host: &mut dyn InfiniteHost, path: &std::path::Path) {
     let waker = host.waker();
     let st = host.infinite_mut();
+    if st.busy {
+        return;
+    }
     st.look.bg_path = path.to_string_lossy().into_owned();
     worker::save_look(&st.look);
     reload_bg_image(st, waker);
@@ -1485,20 +1546,35 @@ pub fn reset_look(host: &mut dyn InfiniteHost) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn export_look(host: &mut dyn InfiniteHost, path: &std::path::Path) {
     let st = host.infinite_mut();
-    worker::save_look(&st.look);
-    let shared = std::fs::read_to_string(worker::look_file())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .map(|mut v| {
-            if let Some(o) = v.as_object_mut() {
-                o.remove("bgPath");
-            }
-            serde_json::to_string_pretty(&v).unwrap_or_default()
-        });
-    st.look_note = Some(match shared.map(|text| std::fs::write(path, text)) {
-        Some(Ok(())) => (true, format!("Look saved to {}.", path.display())),
-        Some(Err(e)) => (false, format!("Could not save the look: {e}")),
-        None => (false, "Could not read the current look.".into()),
+    if let Err(e) = worker::save_look_checked(&st.look) {
+        st.look_note = Some((false, format!("Could not persist the current look: {e}")));
+        return;
+    }
+    let s = &st.look;
+    let body = serde_json::json!({
+        "dialogOpacity": s.dialog_opacity,
+        "modalW": s.modal_w,
+        "modalH": s.modal_h,
+        "bgOpacity": s.bg_opacity,
+        "bgBlur": s.bg_blur,
+        "bgFit": s.bg_fit,
+        "bgPaused": s.bg_paused,
+        "accentColor": s.accent_color,
+        "textColor": s.text_color,
+        "composerColor": s.composer_color,
+        "composerOpacity": s.composer_opacity,
+        "composerBorder": s.composer_border,
+        "recoveryColor": s.recovery_color,
+        "recoveryOpacity": s.recovery_opacity,
+        "rainbowTarget": s.rainbow_target,
+        "showAllModes": s.show_all_modes,
+        "verboseStatus": s.verbose_status,
+        "winDictation": s.win_dictation,
+    });
+    let text = serde_json::to_string_pretty(&body).unwrap_or_default();
+    st.look_note = Some(match std::fs::write(path, text) {
+        Ok(()) => (true, format!("Look saved to {}.", path.display())),
+        Err(e) => (false, format!("Could not save the look: {e}")),
     });
 }
 

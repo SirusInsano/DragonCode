@@ -2,9 +2,10 @@
 // The user's own OmniRoute (or any OpenAI-compatible gateway): connecting asks for its
 // API address and key, and the models are whatever that server lists at `<address>/models`.
 
+import { createHash } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import { Integration, Model, Provider } from "@opencode/plugin"
-import { credentialSettings } from "./credential-settings"
+import { activeCredential, credentialSettings } from "./credential-settings"
 
 const providerID = Provider.ID.make("omniroute")
 const integrationID = Integration.ID.make("omniroute")
@@ -12,35 +13,55 @@ const catalogKey = "omniroute-model-catalog"
 // shortcut: gateways rarely report limits, so a listed model without one gets these; set them per model in config if they matter.
 const DEFAULT_CONTEXT = 128_000
 const DEFAULT_OUTPUT = 16_384
+const MAX_CONTEXT = 2_000_000
 
 type CatalogModel = { id: string; context: number }
-type Catalog = { baseURL: string; models: CatalogModel[] }
+type Catalog = { baseURL: string; models: CatalogModel[]; owner?: string }
 
 type StorageLike = {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
 }
 
-/** The address as typed, without trailing slashes; anything that is not http(s) counts as none. */
+/** The address as typed, without trailing slashes; anything that is not a well-formed http(s) URL counts as none. */
 export function baseURLOf(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined
   const trimmed = value.trim().replace(/\/+$/, "")
-  return /^https?:\/\/[^\s/]+/i.test(trimmed) ? trimmed : undefined
+  if (!trimmed || /\s/.test(trimmed)) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined
+    if (!parsed.hostname) return undefined
+    return trimmed
+  } catch {
+    return undefined
+  }
+}
+
+function ownerOf(baseURL: string, apiKey: string): string {
+  return createHash("sha256").update(`${baseURL}\n${apiKey}`).digest("hex")
+}
+
+function validContext(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return undefined
+  return Math.min(value, MAX_CONTEXT)
 }
 
 function parseCatalog(value: unknown): Catalog | undefined {
   if (!value || typeof value !== "object") return undefined
-  const raw = value as { baseURL?: unknown; models?: unknown }
+  const raw = value as { baseURL?: unknown; models?: unknown; owner?: unknown }
   if (typeof raw.baseURL !== "string" || !Array.isArray(raw.models)) return undefined
   const models: CatalogModel[] = []
   for (const item of raw.models) {
     if (!item || typeof item !== "object") return undefined
     const model = item as { id?: unknown; context?: unknown }
-    if (typeof model.id !== "string" || typeof model.context !== "number") return undefined
-    if (!Number.isInteger(model.context)) return undefined
-    models.push({ id: model.id, context: model.context })
+    if (typeof model.id !== "string") return undefined
+    const context = validContext(model.context)
+    if (context === undefined) return undefined
+    models.push({ id: model.id, context })
   }
-  return { baseURL: raw.baseURL, models }
+  const owner = typeof raw.owner === "string" && /^[0-9a-f]{64}$/.test(raw.owner) ? raw.owner : undefined
+  return { baseURL: raw.baseURL, models, ...(owner ? { owner } : {}) }
 }
 
 function parseListing(value: unknown): { id: string; context?: number }[] | undefined {
@@ -56,8 +77,7 @@ function parseListing(value: unknown): { id: string; context?: number }[] | unde
       out.push({ id: entry.id })
       continue
     }
-    if (typeof entry.context_length !== "number" || !Number.isFinite(entry.context_length)) return undefined
-    out.push({ id: entry.id, context: entry.context_length })
+    out.push({ id: entry.id, context: validContext(entry.context_length) })
   }
   return out
 }
@@ -93,18 +113,41 @@ export async function setupOmniRoute(
     else signal.addEventListener("abort", onAbort, { once: true })
   }
 
+  const clearCatalog = async (): Promise<void> => {
+    const empty = catalog.current.models.length === 0 && !catalog.current.baseURL && !catalog.current.owner
+    if (empty) return
+    catalog.current = { baseURL: "", models: [] }
+    await storage.set(catalogKey, catalog.current).catch(() => {})
+    if (controller.signal.aborted) return
+    await ctx.provider.reload().catch(() => {})
+  }
+
+  const resolveAccount = async (): Promise<{ baseURL: string; apiKey: string; identity: string } | null> => {
+    const { credential } = await activeCredential(ctx, integrationID)
+    if (controller.signal.aborted || credential?.type !== "key") return null
+    const baseURL = baseURLOf(credential.metadata?.baseURL)
+    if (!baseURL) return null
+    const apiKey = credential.key ?? ""
+    return { baseURL, apiKey, identity: ownerOf(baseURL, apiKey) }
+  }
+
   const refreshOnce = async (): Promise<void> => {
     if (controller.signal.aborted) return
-    const connection = await ctx.integration.connection.active(integrationID)
+    const resolved = await resolveAccount()
     if (controller.signal.aborted) return
-    const credential = connection
-      ? await ctx.integration.connection.resolve(connection).catch(() => undefined)
-      : undefined
-    if (controller.signal.aborted) return
-    const baseURL = credential?.type === "key" ? baseURLOf(credential.metadata?.baseURL) : undefined
-    if (credential?.type !== "key" || !baseURL) return
+    if (!resolved) {
+      await clearCatalog()
+      return
+    }
+    const { baseURL, apiKey, identity } = resolved
+    // A catalog belongs to the credential that fetched it. Clear it before probing a new/lost
+    // account so a failed listing never leaves the previous account's models or baseURL exposed.
+    if (catalog.current.models.length > 0 && catalog.current.owner !== identity) {
+      await clearCatalog()
+      if (controller.signal.aborted) return
+    }
     const headers: Record<string, string> = { accept: "application/json" }
-    if (credential.key) headers["Authorization"] = `Bearer ${credential.key}`
+    if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`
     const response = await fetch(`${baseURL}/models`, {
       headers,
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
@@ -119,11 +162,15 @@ export async function setupOmniRoute(
     }
     const listing = parseListing(await response.json().catch(() => undefined))
     if (!listing || controller.signal.aborted) return
+    // Discard a response that arrives after the account or baseURL changed while it was in flight.
+    const still = await resolveAccount()
+    if (controller.signal.aborted || !still || still.identity !== identity) return
     const next: Catalog = {
       baseURL,
+      owner: identity,
       models: listing
         .filter((item) => /^[^\s]{1,200}$/.test(item.id))
-        .map((item) => ({ id: item.id, context: Math.round(item.context ?? DEFAULT_CONTEXT) })),
+        .map((item) => ({ id: item.id, context: validContext(item.context) ?? DEFAULT_CONTEXT })),
     }
     if (next.models.length === 0 || sameCatalog(next, catalog.current)) return
     catalog.current = next
@@ -196,9 +243,13 @@ export async function setupOmniRoute(
 
   await ctx.provider.transform((providers) => {
     const settings = account.settings as Record<string, unknown>
-    const baseURL =
-      (typeof settings.baseURL === "string" ? baseURLOf(settings.baseURL) : undefined) ||
-      (catalog.current.baseURL ? catalog.current.baseURL : undefined)
+    const apiKey = typeof settings.apiKey === "string" ? settings.apiKey : ""
+    const settingsBaseURL = typeof settings.baseURL === "string" ? baseURLOf(settings.baseURL) : undefined
+    const identity = settingsBaseURL && apiKey ? ownerOf(settingsBaseURL, apiKey) : undefined
+    const catalogMatches =
+      identity !== undefined && catalog.current.owner === identity && catalog.current.baseURL === settingsBaseURL
+    const baseURL = settingsBaseURL || (catalogMatches ? catalog.current.baseURL : undefined)
+    const models = catalogMatches ? catalog.current.models : []
     providers.add({
       info: {
         id: providerID,
@@ -208,7 +259,7 @@ export async function setupOmniRoute(
         package: "@opencode/ai/providers/openai-compatible",
         settings: { provider: providerID, ...(baseURL ? { baseURL } : {}), ...settings },
       },
-      models: catalog.current.models.map((model) => ({
+      models: models.map((model) => ({
         id: Model.ID.make(model.id),
         modelID: Model.ID.make(model.id),
         providerID,

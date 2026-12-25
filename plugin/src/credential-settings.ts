@@ -53,30 +53,63 @@ export async function credentialSettings<T extends Record<string, unknown>>(
   }
 
   const handle: CredentialSettings<T> = {
-    settings: controller.signal.aborted ? ({} as T) : await load(),
+    settings: {} as T,
     stop: () => {
       signal?.removeEventListener("abort", onAbort)
       controller.abort()
     },
   }
 
+  let loaded = false
+  let dirty = false
+  let reloading: Promise<void> | null = null
+
+  const reload = (): Promise<void> => {
+    if (reloading) return reloading
+    reloading = (async () => {
+      try {
+        const next = await load()
+        if (controller.signal.aborted) return
+        if (JSON.stringify(next) === JSON.stringify(handle.settings)) return
+        handle.settings = next
+        await ctx.provider.reload().catch(() => {})
+      } finally {
+        reloading = null
+      }
+    })()
+    return reloading
+  }
+
+  // Start consuming switch events before the initial load resolves so a switch emitted during
+  // startup is queued (dirty) and re-read once instead of being lost between load and subscribe.
+  const subscription = ctx.event.subscribe({ types: ["credential.switched"], signal: controller.signal })
   void (async () => {
-    if (controller.signal.aborted) return
     try {
-      for await (const raw of ctx.event.subscribe({ types: ["credential.switched"], signal: controller.signal })) {
+      for await (const raw of subscription) {
         if (controller.signal.aborted) break
         const event = raw as { data?: { integrationID?: string } }
         if (event.data?.integrationID !== integrationID) continue
-        const next = await load()
-        if (controller.signal.aborted) break
-        if (JSON.stringify(next) === JSON.stringify(handle.settings)) continue
-        handle.settings = next
-        await ctx.provider.reload().catch(() => {})
+        if (!loaded) {
+          dirty = true
+          continue
+        }
+        await reload()
       }
     } catch {
       // aborted on unload
     }
   })()
+
+  if (controller.signal.aborted) {
+    loaded = true
+    return handle
+  }
+  handle.settings = await load()
+  loaded = true
+  if (dirty && !controller.signal.aborted) {
+    dirty = false
+    await reload()
+  }
 
   return handle
 }

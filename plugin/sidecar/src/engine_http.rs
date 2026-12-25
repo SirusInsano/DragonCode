@@ -4,6 +4,8 @@ use infinite_core::engine as eng;
 use infinite_core::providers;
 use infinite_core::{agents_md, host, vpn_clients, warp_direct};
 use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub struct State {
@@ -83,15 +85,16 @@ fn load_history() -> Result<Vec<Value>, String> {
     read_history(&history_file())
 }
 
-fn append_history(path: &std::path::Path, item: Value) -> Result<(), String> {
+fn append_history(path: &Path, item: Value) -> Result<(), String> {
     let mut items = match read_history(path) {
         Ok(items) => items,
         Err(e) if e.contains("not valid JSON") => {
             let backup = quarantine_history(path)?;
-            return Err(format!(
+            eprintln!(
                 "history file was malformed ({e}); moved to {}",
                 backup.display()
-            ));
+            );
+            Vec::new()
         }
         Err(e) => return Err(e),
     };
@@ -147,7 +150,7 @@ fn record_history(mode: &str, ok: bool, ip: &str) {
 
 fn record_result(mode: &str, result: &Value) {
     // A rotation cancelled by Stop returns `stopped` (or lands after the latch), so it must not
-    // write connection history or settle open limit events as a successful recovery.
+    // write connection history as a successful recovery.
     if result["stopped"].as_bool() == Some(true) || eng::is_stopped() {
         return;
     }
@@ -155,9 +158,6 @@ fn record_result(mode: &str, result: &Value) {
     let ip = result["ip"].as_str().unwrap_or("");
     let reported = result["mode"].as_str().filter(|s| !s.is_empty()).unwrap_or(mode);
     record_history(reported, ok, ip);
-    if ok {
-        mark_recovered("rotation");
-    }
 }
 
 fn now_ms_u64() -> u64 {
@@ -191,26 +191,75 @@ fn events_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn load_limit_events() -> Vec<Value> {
-    std::fs::read_to_string(events_file())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-        .unwrap_or_default()
+fn read_limit_events(path: &Path) -> Result<Vec<Value>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<Value>>(&raw)
+        .map_err(|e| format!("limit events {} is not valid JSON: {e}", path.display()))
 }
 
-fn write_limit_events(events: &[Value]) {
+fn quarantine_limit_events(path: &Path) -> Result<PathBuf, String> {
+    let backup = path.with_file_name(format!(
+        "{}.corrupt-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("infinite-limit-events.json"),
+        now_ms_u64()
+    ));
+    std::fs::rename(path, &backup)
+        .map_err(|e| format!("could not quarantine {}: {e}", path.display()))?;
+    Ok(backup)
+}
+
+fn load_limit_events_for_write(path: &Path) -> Result<Vec<Value>, String> {
+    match read_limit_events(path) {
+        Ok(items) => Ok(items),
+        Err(e) if e.contains("not valid JSON") => {
+            let backup = quarantine_limit_events(path)?;
+            eprintln!("limit events file was malformed ({e}); moved to {}", backup.display());
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn write_limit_events(events: &[Value]) -> Result<(), String> {
     let path = events_file();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    if let Ok(text) = serde_json::to_string(events) {
-        let _ = std::fs::write(path, text);
+    let text = serde_json::to_string(events).map_err(|e| e.to_string())?;
+    let tmp = path.with_file_name(format!(
+        ".infinite-limit-events.tmp-{}-{}",
+        std::process::id(),
+        now_ms_u64()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
     }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not replace {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn record_limit_event(session_id: &str) {
     let _guard = events_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut events = load_limit_events();
+    let path = events_file();
+    let mut events = match load_limit_events_for_write(&path) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("record_limit_event: {e}");
+            return;
+        }
+    };
     // The plugin retry hook and failed-event handler can both report the same limit; one open
     // event per session keeps the timeline and recovery averages honest.
     if events.iter().any(|ev| {
@@ -229,16 +278,26 @@ fn record_limit_event(session_id: &str) {
         let drop = events.len() - 200;
         events.drain(0..drop);
     }
-    write_limit_events(&events);
+    if let Err(e) = write_limit_events(&events) {
+        eprintln!("record_limit_event write failed: {e}");
+    }
 }
 
-fn mark_recovered(reason: &str) {
+#[allow(dead_code)]
+fn mark_recovered_for_session(session_id: &str, reason: &str) {
     let _guard = events_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut events = load_limit_events();
+    let path = events_file();
+    let mut events = match load_limit_events_for_write(&path) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("mark_recovered_for_session: {e}");
+            return;
+        }
+    };
     let at = now_ms_u64();
     let mut changed = false;
     for ev in &mut events {
-        if ev["recoveredAt"].is_null() {
+        if ev["recoveredAt"].is_null() && ev["sessionID"].as_str() == Some(session_id) {
             let started = ev["at"].as_u64().unwrap_or(at);
             ev["recoveredAt"] = json!(at);
             ev["recoveryMs"] = json!(at.saturating_sub(started));
@@ -247,12 +306,14 @@ fn mark_recovered(reason: &str) {
         }
     }
     if changed {
-        write_limit_events(&events);
+        if let Err(e) = write_limit_events(&events) {
+            eprintln!("mark_recovered_for_session write failed: {e}");
+        }
     }
 }
 
-/// Watch-loop rotations bypass the control HTTP rotate routes; record their result so limit
-/// events settle and connection history / exit health stay complete.
+/// Watch-loop rotations bypass the control HTTP rotate routes; record their result so connection
+/// history stays complete.
 pub(crate) fn record_watch_rotation(result: &Value) {
     if result["ok"].as_bool() != Some(true) {
         return;
@@ -266,7 +327,13 @@ pub(crate) fn record_watch_rotation(result: &Value) {
 
 /// Dashboard summary: limit timeline, latest recovery duration and per-exit success rates.
 fn dashboard_extra() -> Value {
-    let events = load_limit_events();
+    let events = {
+        let _guard = events_lock().lock().unwrap_or_else(|e| e.into_inner());
+        read_limit_events(&events_file()).unwrap_or_else(|e| {
+            eprintln!("dashboard_extra limit events: {e}");
+            Vec::new()
+        })
+    };
     let history = load_history().unwrap_or_default();
     let mut exits: std::collections::BTreeMap<String, (u64, u64)> = std::collections::BTreeMap::new();
     for item in &history {
@@ -636,21 +703,35 @@ pub async fn dispatch(
             let id = token_tracker_id() as f64;
             let store = token_store_file();
             let db = token_db_file();
-            match infinite_tokens::tracker_record_usage(
-                id,
-                store.clone(),
-                Some(db),
-                session_id,
-                raw_tokens,
-                ip,
-            ) {
-                Ok(res) => {
-                    if res["dirty"].as_bool() == Some(true) {
-                        let _ = infinite_tokens::tracker_flush(id, store);
-                    }
-                    ok(json!({ "ok": true, "applied": res["applied"].as_bool().unwrap_or(false) }))
+            let result = tokio::task::spawn_blocking(move || {
+                let res = infinite_tokens::tracker_record_usage(
+                    id,
+                    store.clone(),
+                    Some(db),
+                    session_id,
+                    raw_tokens,
+                    ip,
+                )?;
+                let mut flush_error: Option<String> = None;
+                if res["dirty"].as_bool() == Some(true)
+                    && let Err(e) = infinite_tokens::tracker_flush(id, store)
+                {
+                    flush_error = Some(e);
                 }
-                Err(e) => err(e),
+                Ok::<(bool, Option<String>), String>((
+                    res["applied"].as_bool().unwrap_or(false),
+                    flush_error,
+                ))
+            })
+            .await;
+            match result {
+                Ok(Ok((applied, None))) => ok(json!({ "ok": true, "applied": applied })),
+                Ok(Ok((applied, Some(flush_err)))) => (
+                    500,
+                    json!({ "ok": false, "applied": applied, "message": format!("token flush failed: {flush_err}") }),
+                ),
+                Ok(Err(e)) => err(e),
+                Err(e) => err(format!("token record task failed: {e}")),
             }
         }
 
@@ -811,10 +892,11 @@ pub async fn dispatch(
                     "instanceId": instance_id(),
                 }));
             }
-            // Record first: a fast rotation can finish and settle the event before the handler
-            // returns, and the event must exist for that recovery to attach to.
-            record_limit_event(&session_id);
+            // Hand off first so a rejected recovery never leaves an orphan open limit event.
             let handled = infinite_core::watch::request_limit_recovery(&session_id);
+            if handled {
+                record_limit_event(&session_id);
+            }
             ok(json!({
                 "ok": true,
                 "handled": handled,
@@ -902,14 +984,19 @@ pub async fn dispatch(
             }
         }
 
-        ("GET", "/look") => match crate::host_look::get() {
-            Ok(v) => (200, v),
-            Err(e) => (e.status(), json!({ "ok": false, "message": e.message() })),
+        ("GET", "/look") => match tokio::task::spawn_blocking(crate::host_look::get).await {
+            Ok(Ok(v)) => (200, v),
+            Ok(Err(e)) => (e.status(), json!({ "ok": false, "message": e.message() })),
+            Err(e) => err(format!("look task failed: {e}")),
         },
-        ("POST", "/look") => match crate::host_look::set(body) {
-            Ok(v) => (200, v),
-            Err(e) => (e.status(), json!({ "ok": false, "message": e.message() })),
-        },
+        ("POST", "/look") => {
+            let body_owned = body.clone();
+            match tokio::task::spawn_blocking(move || crate::host_look::set(&body_owned)).await {
+                Ok(Ok(v)) => (200, v),
+                Ok(Err(e)) => (e.status(), json!({ "ok": false, "message": e.message() })),
+                Err(e) => err(format!("look task failed: {e}")),
+            }
+        }
 
         _ => (404, json!({ "ok": false, "message": "not found" })),
     }
@@ -934,14 +1021,17 @@ mod tests {
         let corrupt = "[{\"at\":1,\"mode\":\"WARP\"";
         std::fs::write(&path, corrupt).unwrap();
 
-        let err = append_history(&path, json!({ "at": 2, "mode": "TOR", "ok": true, "ip": "" }))
-            .unwrap_err();
-        assert!(err.contains("malformed"), "{err}");
-        assert!(!path.exists(), "corrupt history must not be overwritten in place");
+        append_history(&path, json!({ "at": 2, "mode": "TOR", "ok": true, "ip": "" }))
+            .expect("SR-012: quarantine malformed history and still persist new event");
+        let fresh: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0]["mode"].as_str(), Some("TOR"));
         let backups: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.path())
+            .filter(|p| p != &path)
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), corrupt);

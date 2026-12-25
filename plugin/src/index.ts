@@ -298,7 +298,11 @@ function sharedResumeState(): SharedResumeState {
   return g[SHARED_RESUME_KEY]!
 }
 
-async function fetchActiveSessionMap(svc: { url: string; auth?: string }): Promise<Record<string, unknown> | null> {
+type ActiveSessionLookup =
+  | { ok: true; map: Record<string, unknown> }
+  | { ok: false }
+
+async function fetchActiveSessionMap(svc: { url: string; auth?: string }): Promise<ActiveSessionLookup> {
   const headers: Record<string, string> = {}
   if (svc.auth) headers["Authorization"] = svc.auth
   try {
@@ -306,11 +310,12 @@ async function fetchActiveSessionMap(svc: { url: string; auth?: string }): Promi
       headers,
       signal: AbortSignal.timeout(5_000),
     })
-    if (!res.ok) return null
+    if (!res.ok) return { ok: false }
     const body = (await res.json()) as { data?: unknown }
-    return asRecord(body?.data)
+    const map = asRecord(body?.data)
+    return map ? { ok: true, map } : { ok: false }
   } catch {
-    return null
+    return { ok: false }
   }
 }
 
@@ -323,94 +328,121 @@ async function waitForSessionIdle(
   const deadline = Date.now() + maxMs
   while (Date.now() < deadline) {
     if (cancelled?.()) return false
-    const active = await fetchActiveSessionMap(svc)
+    const lookup = await fetchActiveSessionMap(svc)
     if (cancelled?.()) return false
-    if (active && !(sessionID in active)) return true
+    if (lookup.ok && !(sessionID in lookup.map)) return true
     await new Promise((resolve) => setTimeout(resolve, 250))
   }
   if (cancelled?.()) return false
-  const active = await fetchActiveSessionMap(svc)
-  return active ? !(sessionID in active) : true
+  const lookup = await fetchActiveSessionMap(svc)
+  return lookup.ok && !(sessionID in lookup.map)
+}
+
+type CleanupOutcome = "ok" | "active" | "failed" | "cancelled"
+
+type CleanTrailingResult = {
+  outcome: CleanupOutcome
+  reverted: boolean
+  pendingResume: boolean
 }
 
 /** Exact port of `clean_trailing_retries` from `infinite-core/src/engine/probe.rs`, with idle wait and 409 retry. */
 async function cleanTrailingRetries(
   sessionID: string,
   cancelled?: () => boolean,
-): Promise<{ reverted: boolean; pendingResume: boolean; active: boolean }> {
+): Promise<CleanTrailingResult> {
   const aborted = () => cancelled?.() === true
-  if (aborted()) return { reverted: false, pendingResume: false, active: false }
+  const cancelledResult: CleanTrailingResult = { outcome: "cancelled", reverted: false, pendingResume: false }
+  const failedResult: CleanTrailingResult = { outcome: "failed", reverted: false, pendingResume: false }
+  if (aborted()) return cancelledResult
   const svc = await readServiceInfo()
-  if (!svc || aborted()) return { reverted: false, pendingResume: false, active: false }
+  if (aborted()) return cancelledResult
+  if (!svc) return failedResult
   const baseUrl = `${svc.url}/api/session/${encodeURIComponent(sessionID)}`
   const headers: Record<string, string> = {}
   if (svc.auth) headers["Authorization"] = svc.auth
   try {
     const idle = await waitForSessionIdle(svc, sessionID, 4_000, cancelled)
-    if (aborted()) return { reverted: false, pendingResume: false, active: false }
+    if (aborted()) return cancelledResult
+    if (!idle) {
+      console.warn(`[infinite] skipped revert in ${sessionID}: could not confirm session is idle`)
+      return failedResult
+    }
     const res = await fetch(`${baseUrl}/message?limit=100&order=desc`, {
       headers,
       signal: AbortSignal.timeout(10_000),
     })
-    if (!res.ok) return { reverted: false, pendingResume: false, active: !idle }
-    const json = (await res.json()) as unknown
-    if (aborted()) return { reverted: false, pendingResume: false, active: false }
+    if (aborted()) return cancelledResult
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      console.warn(`[infinite] message read failed for ${sessionID}: HTTP ${res.status}`)
+      return failedResult
+    }
+    const json = (await res.json().catch(() => undefined)) as unknown
+    if (aborted()) return cancelledResult
     const rawMsgs = Array.isArray(json)
       ? json
       : Array.isArray((json as { data?: unknown })?.data)
         ? ((json as { data: unknown[] }).data)
         : null
-    if (!rawMsgs || rawMsgs.length === 0) return { reverted: false, pendingResume: false, active: !idle }
+    if (!rawMsgs) {
+      console.warn(`[infinite] message read for ${sessionID} returned an invalid body`)
+      return failedResult
+    }
+    if (rawMsgs.length === 0) return { outcome: "ok", reverted: false, pendingResume: false }
     const ordered = rawMsgs.slice().reverse()
     const pendingResume = hasTrailingPendingAutoResume(ordered)
     const targetId = findTrailingBarrenResumeId(ordered)
-    if (!targetId) return { reverted: false, pendingResume, active: !idle }
-    if (!idle) {
-      console.warn(`[infinite] skipped revert in ${sessionID}: session is still active`)
-      return { reverted: false, pendingResume, active: true }
-    }
+    if (!targetId) return { outcome: "ok", reverted: false, pendingResume }
 
     let staged = false
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (aborted()) return { reverted: false, pendingResume, active: false }
+      if (aborted()) return cancelledResult
       const stageRes = await fetch(`${baseUrl}/revert/stage`, {
         method: "POST",
         headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify({ messageID: targetId, files: false }),
         signal: AbortSignal.timeout(10_000),
       })
-      if (aborted()) return { reverted: false, pendingResume, active: false }
+      if (aborted()) return cancelledResult
       if (stageRes.ok) {
         staged = true
+        await stageRes.body?.cancel().catch(() => {})
         break
       }
       if (stageRes.status === 409 && attempt < 2) {
+        await stageRes.body?.cancel().catch(() => {})
         const becameIdle = await waitForSessionIdle(svc, sessionID, 2_000, cancelled)
-        if (aborted()) return { reverted: false, pendingResume, active: false }
+        if (aborted()) return cancelledResult
         if (!becameIdle) break
         continue
       }
+      await stageRes.body?.cancel().catch(() => {})
       console.warn(`[infinite] revert/stage failed for ${sessionID} (${targetId}): HTTP ${stageRes.status}`)
-      return { reverted: false, pendingResume, active: stageRes.status === 409 }
+      return { outcome: stageRes.status === 409 ? "active" : "failed", reverted: false, pendingResume }
     }
-    if (!staged && !aborted()) return { reverted: false, pendingResume, active: true }
+    if (!staged) return aborted() ? cancelledResult : { outcome: "failed", reverted: false, pendingResume }
 
-    if (aborted()) return { reverted: false, pendingResume, active: false }
+    if (aborted()) return cancelledResult
     const commitRes = await fetch(`${baseUrl}/revert/commit`, {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },
       body: "{}",
       signal: AbortSignal.timeout(10_000),
     })
+    if (aborted()) return cancelledResult
     if (commitRes.ok) {
+      await commitRes.body?.cancel().catch(() => {})
       console.log(`[infinite] reverted barren retry turns from ${targetId} in ${sessionID}`)
-      return { reverted: true, pendingResume: false, active: false }
+      return { outcome: "ok", reverted: true, pendingResume: false }
     }
+    await commitRes.body?.cancel().catch(() => {})
     console.warn(`[infinite] revert/commit failed for ${sessionID}: HTTP ${commitRes.status}`)
-    return { reverted: false, pendingResume, active: commitRes.status === 409 }
+    return { outcome: "failed", reverted: false, pendingResume }
   } catch (error) {
-    if (!aborted()) console.warn(`[infinite] cleanTrailingRetries failed for ${sessionID}`, error)
-    return { reverted: false, pendingResume: false, active: false }
+    if (aborted()) return cancelledResult
+    console.warn(`[infinite] cleanTrailingRetries failed for ${sessionID}`, error)
+    return failedResult
   }
 }
 
@@ -488,11 +520,14 @@ export default Plugin.define({
     let inflight: Promise<boolean> | null = null
     let disposed = false
     let stopSyncBusy = false
-    const activeSessions = new Set<string>()
+    const controller = new AbortController()
+    const activeSessions = new Map<string, number>()
+    const ACTIVE_SESSION_TTL_MS = 30 * 60_000
     const limitRetrySessions = new Set<string>()
     const limitRetryAt = new Map<string, number>()
     const LIMIT_RETRY_TTL_MS = 5 * 60_000
     const drainWaiters = new Set<() => void>()
+    const autoResumeTasks = new Set<Promise<void>>()
     const recentLimitRotations = new Map<
       string,
       { at: number; ok: boolean; epoch: number; generation: number }
@@ -503,6 +538,9 @@ export default Plugin.define({
       if (stopRequested()) return
       limitRetrySessions.add(id)
       limitRetryAt.set(id, Date.now())
+      // A limit-retry session is excluded from blockingActiveSessions by the retry set itself;
+      // dropping it from the active map keeps an expired marker from turning into a blocker later.
+      activeSessions.delete(id)
     }
     const clearLimitRetry = (id: string) => {
       limitRetrySessions.delete(id)
@@ -515,8 +553,29 @@ export default Plugin.define({
         if (at < cutoff) {
           limitRetryAt.delete(id)
           limitRetrySessions.delete(id)
+          activeSessions.delete(id)
         }
       }
+    }
+    const pruneActiveSessions = () => {
+      const cutoff = Date.now() - ACTIVE_SESSION_TTL_MS
+      for (const [id, at] of activeSessions) {
+        if (at < cutoff) activeSessions.delete(id)
+      }
+    }
+    const reconcileActiveSessions = async (): Promise<void> => {
+      const svc = await readServiceInfo()
+      if (!svc) return
+      const lookup = await fetchActiveSessionMap(svc)
+      if (!lookup.ok) return
+      const now = Date.now()
+      const next = new Map<string, number>()
+      for (const id of Object.keys(lookup.map)) {
+        if (!isProbeSession(id)) next.set(id, now)
+      }
+      activeSessions.clear()
+      for (const [id, at] of next) activeSessions.set(id, at)
+      notifyActiveChanged()
     }
 
     const notifyActiveChanged = () => {
@@ -552,14 +611,16 @@ export default Plugin.define({
       }
     }
     const refreshStopGate = async (): Promise<boolean> => {
+      if (disposed || controller.signal.aborted) return true
       await readStatus()
-      return sharedStopState().stopped
+      return disposed || controller.signal.aborted || sharedStopState().stopped
     }
 
     const blockingActiveSessions = (): string[] => {
       pruneLimitRetries()
+      pruneActiveSessions()
       const out: string[] = []
-      for (const id of activeSessions) {
+      for (const id of activeSessions.keys()) {
         if (isProbeSession(id)) continue
         if (limitRetrySessions.has(id)) continue
         out.push(id)
@@ -586,6 +647,42 @@ export default Plugin.define({
         drainWaiters.add(finish)
         signal.addEventListener("abort", finish, { once: true })
       })
+
+    let envRetryBusy = false
+    const scheduleEnvSyncRetry = () => {
+      if (envRetryBusy || disposed || controller.signal.aborted) return
+      envRetryBusy = true
+      void (async () => {
+        let delay = 500
+        try {
+          for (let attempt = 0; attempt < 4 && !disposed && !controller.signal.aborted; attempt++) {
+            await new Promise<void>((resolve) => {
+              if (controller.signal.aborted) {
+                resolve()
+                return
+              }
+              const done = () => {
+                clearTimeout(timer)
+                controller.signal.removeEventListener("abort", done)
+                resolve()
+              }
+              const timer = setTimeout(done, delay)
+              controller.signal.addEventListener("abort", done, { once: true })
+            })
+            if (disposed || controller.signal.aborted) return
+            try {
+              await sidecar.applyEnv()
+              return
+            } catch (error) {
+              console.warn("[infinite] proxy env sync retry failed", error)
+              delay = Math.min(delay * 2, 10_000)
+            }
+          }
+        } finally {
+          envRetryBusy = false
+        }
+      })()
+    }
 
     const waitForOtherSessions = async (why: string, signal: AbortSignal): Promise<boolean> => {
       let lastCount = -1
@@ -622,7 +719,7 @@ export default Plugin.define({
 
     const refreshAutoJb = async (): Promise<AutoJb | null> => {
       try {
-        const state = await sidecar.agentsMd()
+        const state = await sidecar.agentsMd(1_500)
         if (!state.enabled || !state.file || typeof state.content !== "string" || !state.content.trim()) return null
         // Mirror the instruction file the host would load: the sidecar keeps the priority note and
         // content in this file, writes it empty while off and updates it on every Auto JB change.
@@ -674,7 +771,6 @@ export default Plugin.define({
 
     // One rotation at a time. Wait for any parallel active session (not itself in limit retry
     // and not a probe) to finish before rotating so switching the exit IP never drops it mid-flight.
-    const controller = new AbortController()
 
     // Hand a limit session to the sidecar watch loop. It owns the pending set, rotation and
     // synthetic resume when it answers `handled: true`; the caller must then skip its own rotate
@@ -714,8 +810,16 @@ export default Plugin.define({
             console.log(`[infinite] ${why}: ignored rotation result after stop`)
             return false
           }
-          await sidecar.applyEnv()
+          let envFailed = false
+          try {
+            await sidecar.applyEnv()
+          } catch (error) {
+            envFailed = true
+            scheduleEnvSyncRetry()
+            console.warn(`[infinite] ${why}: rotation finished but proxy env sync failed`, error)
+          }
           if (result.ok) {
+            if (envFailed) return false
             console.log(`[infinite] ${why}: ${result.message}`)
             return true
           }
@@ -779,7 +883,7 @@ export default Plugin.define({
       }
       let auto = true
       try {
-        auto = (await sidecar.options()).auto !== false
+        auto = (await sidecar.options(1_500)).auto !== false
       } catch (error) {
         // A sidecar read failure must not turn into a failed retry hook; try recovery and let
         // rotate() report the real failure if the sidecar is down.
@@ -844,7 +948,7 @@ export default Plugin.define({
 
             if (sessionID && !isProbeSession(sessionID)) {
               if (type === "session.execution.started" || type === "session.step.started") {
-                activeSessions.add(sessionID)
+                activeSessions.set(sessionID, Date.now())
                 clearLimitRetry(sessionID)
                 notifyActiveChanged()
               } else if (type === "session.execution.succeeded" || type === "session.execution.interrupted") {
@@ -864,18 +968,20 @@ export default Plugin.define({
             }
 
             if ((type !== "session.step.failed" && type !== "session.execution.failed") || !isLimit) continue
-            void (async () => {
+            const isCancelled = () => disposed || controller.signal.aborted
+            const task = (async () => {
+              if (isCancelled()) return
               if (await refreshStopGate()) return
               const gate = stopSnapshot()
-              if (stopRequested(gate)) return
-              const options = await sidecar.options().catch((error) => {
+              if (isCancelled() || stopRequested(gate)) return
+              const options = await sidecar.options(1_500).catch((error) => {
                 console.warn(`[infinite] could not read options: ${type ?? "limit"}`, error)
                 return null
               })
-              if (!options || options.auto === false || stopRequested(gate)) return
+              if (isCancelled() || !options || options.auto === false || stopRequested(gate)) return
               if (await handoffLimit(sessionID)) return
               const ok = await rotateForLimit(`event ${type ?? "limit"}`, sessionID)
-              if (!ok || type !== "session.execution.failed" || !sessionID || stopRequested(gate)) return
+              if (isCancelled() || !ok || type !== "session.execution.failed" || !sessionID || stopRequested(gate)) return
               const now = Date.now()
               if (inFlightResume.has(sessionID) || now - (lastResume.get(sessionID) ?? 0) < RESUME_COOLDOWN_MS) return
               inFlightResume.add(sessionID)
@@ -883,11 +989,16 @@ export default Plugin.define({
               try {
                 const cleaned = await cleanTrailingRetries(
                   sessionID,
-                  () => stopRequested(gate) || sharedStopState().stopped,
+                  () => isCancelled() || stopRequested(gate) || sharedStopState().stopped,
                 )
-                if (stopRequested(gate)) return
-                if (cleaned.active) {
+                if (isCancelled() || stopRequested(gate) || !stopSnapshotValid(gate)) return
+                if (cleaned.outcome === "cancelled") return
+                if (cleaned.outcome === "active") {
                   console.log(`[infinite] skipped auto-resume for ${sessionID}: session is already running`)
+                  return
+                }
+                if (cleaned.outcome === "failed") {
+                  console.warn(`[infinite] skipped auto-resume for ${sessionID}: trailing cleanup could not be confirmed`)
                   return
                 }
                 if (cleaned.pendingResume && !cleaned.reverted) {
@@ -896,20 +1007,22 @@ export default Plugin.define({
                 }
                 if (options.autoResumeGoal) {
                   const paused = await isGoalPausedByFreeLimit(sessionID)
-                  if (stopRequested(gate)) return
+                  if (isCancelled() || stopRequested(gate)) return
                   if (paused) {
-                    if ((await refreshStopGate()) || stopRequested(gate)) return
+                    if (isCancelled() || (await refreshStopGate()) || stopRequested(gate)) return
                     try {
+                      if (isCancelled()) return
                       await ctx.session.command({ sessionID, name: "goal", text: "resume" })
                       console.log(`[infinite] resumed paused goal in ${sessionID}`)
                       return
                     } catch (error) {
-                      if (stopRequested(gate)) return
+                      if (isCancelled() || stopRequested(gate)) return
                       console.warn(`[infinite] goal resume failed for ${sessionID}, falling back to continue`, error)
                     }
                   }
                 }
-                if ((await refreshStopGate()) || stopRequested(gate)) return
+                if (isCancelled() || (await refreshStopGate()) || stopRequested(gate)) return
+                if (isCancelled()) return
                 await ctx.session.synthetic({
                   sessionID,
                   text: AUTO_RESUME_TEXT,
@@ -917,11 +1030,17 @@ export default Plugin.define({
                 })
                 console.log(`[infinite] auto-resumed ${sessionID}`)
               } catch (error) {
-                if (!stopRequested(gate)) console.warn(`[infinite] auto-resume failed for ${sessionID}`, error)
+                if (!isCancelled() && !stopRequested(gate)) console.warn(`[infinite] auto-resume failed for ${sessionID}`, error)
               } finally {
                 inFlightResume.delete(sessionID)
               }
             })()
+            autoResumeTasks.add(task)
+            void task
+              .catch((error) => {
+                if (!disposed && !controller.signal.aborted) console.warn("[infinite] auto-resume task failed", error)
+              })
+              .finally(() => autoResumeTasks.delete(task))
           }
         } catch (error) {
           failure = error
@@ -929,6 +1048,9 @@ export default Plugin.define({
         if (controller.signal.aborted) return
         if (failure) console.warn("[infinite] event stream failed; reconnecting", failure)
         else console.warn("[infinite] event stream ended; reconnecting")
+        // Events between stream drop and reconnect are lost: reconcile the active set from the
+        // host so a finished session cannot keep blocking rotations, and a running one stays tracked.
+        await reconcileActiveSessions().catch(() => {})
         await new Promise<void>((resolve) => {
           const finish = () => {
             clearTimeout(timer)
@@ -953,8 +1075,14 @@ export default Plugin.define({
       // wherever the engine actually has it, so read the real state instead of assuming.
       await refreshStopGate()
       if (result.ok === false) return `infinite: ${result.message ?? `could not set ${mode}`}`
-      await sidecar.applyEnv()
       const detail = result.ip ? ` (${result.ip})` : ""
+      try {
+        await sidecar.applyEnv()
+      } catch (error) {
+        scheduleEnvSyncRetry()
+        const message = error instanceof Error ? error.message : String(error)
+        return `infinite: mode ${result.mode ?? mode}${detail} set, but proxy env sync failed (${message}); retrying`
+      }
       return `infinite: mode ${result.mode ?? mode}${detail}${result.message ? ` -- ${result.message}` : ""}`
     }
 
@@ -1024,20 +1152,30 @@ export default Plugin.define({
             case "stop":
             case "cancel": {
               const result = await sidecar.cancel()
-              observeStop(true, result.stopGeneration, stopObservationSeq(), result.instanceId)
-              if (typeof result.stopGeneration !== "number" || typeof result.instanceId !== "string") {
+              if (result.ok === true) {
+                observeStop(true, result.stopGeneration, stopObservationSeq(), result.instanceId)
+                if (typeof result.stopGeneration !== "number" || typeof result.instanceId !== "string") {
+                  await refreshStopGate()
+                }
+                text = `infinite: ${result.message ?? "rotation stopped"}`
+              } else {
                 await refreshStopGate()
+                text = `infinite: stop failed -- ${result.message ?? "sidecar did not confirm"}`
               }
-              text = `infinite: ${result.message ?? "rotation stopped"}`
               break
             }
             case "stop-forever": {
               const result = await sidecar.stopForever()
-              observeStop(true, result.stopGeneration, stopObservationSeq(), result.instanceId)
-              if (typeof result.stopGeneration !== "number" || typeof result.instanceId !== "string") {
+              if (result.ok === true) {
+                observeStop(true, result.stopGeneration, stopObservationSeq(), result.instanceId)
+                if (typeof result.stopGeneration !== "number" || typeof result.instanceId !== "string") {
+                  await refreshStopGate()
+                }
+                text = `infinite: ${result.message ?? "continuous rotation stopped"}`
+              } else {
                 await refreshStopGate()
+                text = `infinite: stop failed -- ${result.message ?? "sidecar did not confirm"}`
               }
-              text = `infinite: ${result.message ?? "continuous rotation stopped"}`
               break
             }
             case "force-unlock": {
@@ -1142,7 +1280,7 @@ export default Plugin.define({
       })
     }, 1_000)
 
-    return () => {
+    return async () => {
       disposed = true
       clearInterval(watchdog)
       clearInterval(stopWatch)
@@ -1160,6 +1298,12 @@ export default Plugin.define({
         }
       }
       sidecar.stop()
+      if (autoResumeTasks.size > 0) {
+        await Promise.race([
+          Promise.allSettled([...autoResumeTasks]).then(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+        ])
+      }
     }
   },
 })

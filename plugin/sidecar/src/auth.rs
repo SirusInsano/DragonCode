@@ -26,13 +26,22 @@ impl ControlToken {
         match create_token_file(&path) {
             Ok(value) => Ok(Self { value }),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // Another sidecar may be writing the file right now; only the port owner survives,
-                // so both must agree on the token it created.
+                // Another sidecar may be publishing the file right now; only the port owner
+                // survives, so both must agree on the token it created.
                 for _ in 0..50 {
                     if let Some(value) = read_valid(&path) {
                         return Ok(Self { value });
                     }
                     std::thread::sleep(Duration::from_millis(20));
+                }
+                // An empty file left by a crash during creation can be quarantined and replaced;
+                // non-empty malformed content is still rejected loudly.
+                if fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let backup = path.with_file_name(format!("{TOKEN_FILE}.empty-{}", std::process::id()));
+                    let _ = fs::rename(&path, &backup);
+                    if let Ok(value) = create_token_file(&path) {
+                        return Ok(Self { value });
+                    }
                 }
                 Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -67,6 +76,11 @@ fn create_token_file(path: &Path) -> io::Result<String> {
     let mut bytes = [0u8; TOKEN_BYTES];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
     let value: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(".{TOKEN_FILE}.tmp-{}-{nonce}", std::process::id()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -74,15 +88,20 @@ fn create_token_file(path: &Path) -> io::Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    if let Err(error) = file
+    let mut file = options.open(&tmp)?;
+    let write_res = file
         .write_all(format!("{value}\n").as_bytes())
-        .and_then(|_| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(path);
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&tmp);
         return Err(error);
     }
+    // Exclusive publish: hard_link fails with AlreadyExists instead of clobbering a peer's token,
+    // and never exposes an empty/partial token at `path`.
+    let link_res = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    link_res?;
     Ok(value)
 }
 

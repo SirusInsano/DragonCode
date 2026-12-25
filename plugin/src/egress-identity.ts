@@ -310,11 +310,42 @@ async function rewriteJsonBody(
   }
 }
 
+const MAX_LIMIT_RESPONSE_BYTES = 64 * 1024
+
 async function isLimitResponse(response: Response): Promise<boolean> {
   if (response.status === 429) return true
   if (response.status < 400) return false
-  const text = await response.clone().text().catch(() => "")
-  return LIMIT_BODY_PATTERN.test(text)
+  try {
+    const reader = response.clone().body?.getReader()
+    if (!reader) return false
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (total < MAX_LIMIT_RESPONSE_BYTES) {
+        const { done, value } = await reader.read()
+        if (done || !value) break
+        const remaining = MAX_LIMIT_RESPONSE_BYTES - total
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value
+        chunks.push(slice)
+        total += slice.byteLength
+        if (value.byteLength >= remaining) {
+          await reader.cancel().catch(() => {})
+          break
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return LIMIT_BODY_PATTERN.test(new TextDecoder().decode(merged))
+  } catch {
+    return false
+  }
 }
 
 function parseGeneration(raw: unknown): number {

@@ -363,13 +363,10 @@ pub(self) fn load_saved() -> Saved {
     s
 }
 
-pub(self) fn save_saved(s: &Saved) {
-    if let Ok(mut guard) = st().lock() {
-        guard.saved = Some(s.clone());
-    }
+pub(self) fn save_saved(s: &Saved) -> Result<(), String> {
     let path = settings_file();
     if let Some(p) = path.parent() {
-        let _ = std::fs::create_dir_all(p);
+        std::fs::create_dir_all(p).map_err(|e| format!("could not create {}: {e}", p.display()))?;
     }
     let obj = serde_json::json!({
         "mode": s.mode,
@@ -394,15 +391,23 @@ pub(self) fn save_saved(s: &Saved) {
         "rotateForever": s.rotate_forever,
         "autoResumeGoal": s.auto_resume_goal,
     });
-    // Written beside the file and renamed over it, so a reader never sees it half-written.
-    // Windows refuses the rename while another process reads the file; then it is written in place.
-    let text = serde_json::to_string(&obj).unwrap_or_default();
+    // Write beside the file and rename over it before committing in-memory state so a failed disk
+    // write never leaves memory and disk silently diverged.
+    let text = serde_json::to_string(&obj).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, &text).is_err() || std::fs::rename(&tmp, &path).is_err() {
+    let persisted = std::fs::write(&tmp, &text)
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(rename_err) = persisted {
         let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(&path, &text);
+        std::fs::write(&path, &text).map_err(|e| {
+            format!("could not save {} ({rename_err}; fallback: {e})", path.display())
+        })?;
+    }
+    if let Ok(mut guard) = st().lock() {
+        guard.saved = Some(s.clone());
     }
     *SAVED_STAMP.lock().unwrap_or_else(|p| p.into_inner()) = settings_stamp();
+    Ok(())
 }
 
 /// Serializes the read-modify-write cycles against the shared settings file so two concurrent
@@ -410,10 +415,14 @@ pub(self) fn save_saved(s: &Saved) {
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 fn update_saved(f: impl FnOnce(&mut Saved)) {
+    let _ = try_update_saved(f);
+}
+
+fn try_update_saved(f: impl FnOnce(&mut Saved)) -> Result<(), String> {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut s = load_saved();
     f(&mut s);
-    save_saved(&s);
+    save_saved(&s)
 }
 
 static SAVED_STAMP: Mutex<Option<(std::time::SystemTime, u64)>> = Mutex::new(None);
@@ -520,7 +529,7 @@ fn normalize_proxy(value: &str) -> Option<String> {
     {
         return None;
     }
-    let full = if text.len() >= 7 && text[..7].eq_ignore_ascii_case("http://") {
+    let full = if text.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
         text
     } else {
         format!("http://{text}")
@@ -641,6 +650,9 @@ pub(crate) fn bump_egress_epoch() {
 }
 
 pub(self) fn remember_result(res: Value) -> Value {
+    if is_stopped() {
+        return res;
+    }
     let mode = load_saved().mode;
     if res["ok"].as_bool() == Some(true)
         && let Some(ip) = res["ip"].as_str().filter(|s| !s.is_empty())
@@ -825,21 +837,36 @@ pub async fn fetch_list(url_str: String) -> Result<Value, String> {
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
     if literal_ip.is_none() {
-        for addr in &pinned {
-            builder = builder.resolve(&host, *addr);
-        }
+        builder = builder.resolve_to_addrs(&host, &pinned);
     }
     let client = builder.build().map_err(|e| e.to_string())?;
+    const MAX_LIST_BYTES: usize = 2_000_000;
     let text = match client.get(parsed).send().await {
-        Ok(r) if r.status().is_success() => {
-            if r.content_length().is_some_and(|n| n > 2_000_000) {
+        Ok(mut r) if r.status().is_success() => {
+            if r.content_length().is_some_and(|n| n > MAX_LIST_BYTES as u64) {
                 return Ok(serde_json::json!({ "ok": false, "text": "" }));
             }
-            r.text().await.unwrap_or_default()
+            let mut buf = Vec::new();
+            loop {
+                match r.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if buf.len().saturating_add(chunk.len()) > MAX_LIST_BYTES {
+                            return Ok(serde_json::json!({ "ok": false, "text": "" }));
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(_) => return Ok(serde_json::json!({ "ok": false, "text": "" })),
+                }
+            }
+            match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(_) => return Ok(serde_json::json!({ "ok": false, "text": "" })),
+            }
         }
         _ => String::new(),
     };
-    if !text.is_empty() && text.len() <= 2_000_000 {
+    if !text.is_empty() && text.len() <= MAX_LIST_BYTES {
         Ok(serde_json::json!({ "ok": true, "text": text }))
     } else {
         Ok(serde_json::json!({ "ok": false, "text": "" }))
@@ -893,11 +920,13 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
     };
     let mut turning_off = false;
     let mut turning_auto_off = false;
-    update_saved(|s| {
+    let mut effective_attempts = 15i64;
+    try_update_saved(|s| {
         let next_auto = next["auto"].as_bool().unwrap_or(true);
         turning_auto_off = s.auto && !next_auto;
         s.auto = next_auto;
-        s.attempts = attempts_of(next.get("attempts"));
+        effective_attempts = attempts_of(next.get("attempts"));
+        s.attempts = effective_attempts;
         s.custom = (!custom.is_empty()).then_some(custom);
         s.country = country;
         s.rotate_url = rotate_url;
@@ -920,12 +949,13 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
         if let Some(b) = next["autoResumeGoal"].as_bool() {
             s.auto_resume_goal = b;
         }
-    });
+    })?;
     if turning_off || turning_auto_off {
         cancel_rotation();
+        crate::watch::reset_watch_state();
         clear_status();
     }
-    Ok(js::undefined())
+    Ok(serde_json::json!({ "ok": true, "attempts": effective_attempts }))
 }
 
 /// Port of `getMode` (`infinite.ts:336`).
@@ -1021,12 +1051,20 @@ pub fn service_env() -> Result<Value, String> {
 
 /// Port of `prepareMode` (`infinite.ts:1033`) — never blocks local server startup.
 pub async fn prepare_mode() -> Result<Value, String> {
+    let stop_gen = stop_generation();
     let mode = load_saved().mode;
     ensure_proxy_gate_for_mode(&mode);
     if mode == "TOR" {
         let _ = auto_status("starting Tor…".into(), None, None);
-        tokio::spawn(async {
-            let res = remember_result(start_tor().await);
+        tokio::spawn(async move {
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = start_tor().await;
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = remember_result(res);
             let ok = res["ok"].as_bool() == Some(true);
             let msg = if ok {
                 "Tor active".to_string()
@@ -1039,9 +1077,16 @@ pub async fn prepare_mode() -> Result<Value, String> {
     }
     if mode == "PSIPHON" {
         let _ = auto_status("starting Psiphon…".into(), None, None);
-        tokio::spawn(async {
+        tokio::spawn(async move {
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
             let region = load_saved().country;
-            let res = remember_result(start_psiphon(&region).await);
+            let res = start_psiphon(&region).await;
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = remember_result(res);
             let ok = res["ok"].as_bool() == Some(true);
             let msg = if ok {
                 "Psiphon active".to_string()
@@ -1057,9 +1102,16 @@ pub async fn prepare_mode() -> Result<Value, String> {
     }
     if mode == "LANTERN" {
         let _ = auto_status("starting Lantern…".into(), None, None);
-        tokio::spawn(async {
+        tokio::spawn(async move {
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
             let filter = load_saved().country;
-            let res = remember_result(start_lantern(&filter).await);
+            let res = start_lantern(&filter).await;
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = remember_result(res);
             let ok = res["ok"].as_bool() == Some(true);
             let msg = if ok {
                 "Lantern active".to_string()
@@ -1075,8 +1127,15 @@ pub async fn prepare_mode() -> Result<Value, String> {
     }
     if mode == "URNETWORK" {
         let _ = auto_status("starting URnetwork…".into(), None, None);
-        tokio::spawn(async {
-            let res = remember_result(start_urnetwork().await);
+        tokio::spawn(async move {
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = start_urnetwork().await;
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = remember_result(res);
             let ok = res["ok"].as_bool() == Some(true);
             let msg = if ok {
                 "URnetwork active".to_string()
@@ -1091,7 +1150,12 @@ pub async fn prepare_mode() -> Result<Value, String> {
         return Ok(js::undefined());
     }
     if mode == "PROXY" {
-        tokio::spawn(refill_pool());
+        tokio::spawn(async move {
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            refill_pool().await;
+        });
     }
     if mode == "SOCKS" {
         spawn_socks_bridge(SOCKS_HTTP, false);
@@ -1106,7 +1170,10 @@ pub async fn prepare_mode() -> Result<Value, String> {
         // Auto that fell back to Direct last run looks for a route again, in the background.
         // auto_connect never calls prepare_mode, so this runs once per startup.
         if load_saved().auto_route {
-            tokio::spawn(async {
+            tokio::spawn(async move {
+                if stop_changed(stop_gen) || is_stopped() {
+                    return;
+                }
                 // Another action holding the network goes first; Auto does not run beside it.
                 let Some(epoch) = lock(Some("auto at startup".into()), None)
                     .ok()
@@ -1114,7 +1181,9 @@ pub async fn prepare_mode() -> Result<Value, String> {
                 else {
                     return;
                 };
-                let _ = auto_connect().await;
+                if !stop_changed(stop_gen) && !is_stopped() {
+                    let _ = auto_connect().await;
+                }
                 let _ = unlock_epoch(epoch);
             });
         }
@@ -1134,10 +1203,14 @@ pub async fn prepare_mode() -> Result<Value, String> {
         };
         let _ = auto_status("connecting WARP…".into(), None, None);
         tokio::spawn(async move {
-            let (res, _) = connect_warp().await;
-            let res = remember_result(res);
-            let msg = res["message"].as_str().unwrap_or("").to_string();
-            let _ = auto_status(msg, Some(true), None);
+            if !stop_changed(stop_gen) && !is_stopped() {
+                let (res, _) = connect_warp().await;
+                if !stop_changed(stop_gen) && !is_stopped() {
+                    let res = remember_result(res);
+                    let msg = res["message"].as_str().unwrap_or("").to_string();
+                    let _ = auto_status(msg, Some(true), None);
+                }
+            }
             let _ = unlock_epoch(epoch);
         });
         return Ok(js::undefined());
@@ -1149,8 +1222,15 @@ pub async fn prepare_mode() -> Result<Value, String> {
             None,
             None,
         );
-        tokio::spawn(async {
-            let res = remember_result(pick_proxy().await);
+        tokio::spawn(async move {
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = pick_proxy().await;
+            if stop_changed(stop_gen) || is_stopped() {
+                return;
+            }
+            let res = remember_result(res);
             let ok = res["ok"].as_bool() == Some(true);
             let msg = if ok {
                 "switched to another proxy".to_string()
@@ -1175,6 +1255,9 @@ pub async fn rotate(m: String) -> Result<Value, String> {
 }
 
 pub(crate) async fn rotate_cancellable(m: String, cancel_at: Option<u64>) -> Result<Value, String> {
+    if is_cancelled(cancel_at) {
+        return Ok(stopped_value(m));
+    }
     let res = match m.as_str() {
         "WARP" => Ok(warp::rotate_warp_cancellable(cancel_at).await),
         "TOR" => Ok(rotate_tor().await),
@@ -1184,8 +1267,12 @@ pub(crate) async fn rotate_cancellable(m: String, cancel_at: Option<u64>) -> Res
         "PSIPHON" => Ok(rotate_psiphon().await),
         "LANTERN" => Ok(rotate_lantern().await),
         "URNETWORK" => Ok(rotate_urnetwork().await),
-        _ => Ok(serde_json::json!({ "ok": true, "message": "No proxy (NONE)." })),
+        "NONE" => Ok(serde_json::json!({ "ok": false, "message": "No proxy (NONE)." })),
+        _ => Ok(serde_json::json!({ "ok": false, "message": format!("Unknown mode: {m}") })),
     };
+    if is_cancelled(cancel_at) {
+        return Ok(stopped_value(m));
+    }
     if let Ok(val) = &res
         && val["ok"].as_bool() == Some(true)
     {
@@ -1252,6 +1339,7 @@ async fn tunnels_listening() -> bool {
             || local_listening(WARP_DIRECT_PORT)
             || local_listening(PSIPHON_HTTP)
             || local_listening(LANTERN_HTTP)
+            || local_listening(LANTERN_SOCKS)
     })
     .await
     .unwrap_or(false)
@@ -1351,10 +1439,12 @@ fn local_listening(port: u16) -> bool {
 }
 
 async fn mode_live(mode: &str) -> bool {
-    // URnetwork's route lives in the settings as a remote proxy URL, so there is no local port to
-    // probe. A stored proxy is the honest answer; `apply_mode` re-checks it before reusing it.
     if mode == "URNETWORK" {
-        return !load_saved().urn_proxy.is_empty();
+        let proxy = load_saved().urn_proxy;
+        if proxy.is_empty() {
+            return false;
+        }
+        return net::exit_ip(Some(&proxy), "10", 5_000).await.is_some();
     }
     match mode_port(mode) {
         Some(port) => tokio::task::spawn_blocking(move || local_listening(port))
@@ -2489,10 +2579,15 @@ pub async fn new_ip() -> Result<Value, String> {
     }
     if out["ok"].as_bool() == Some(true)
         && let Ok(checked) = check_ip().await
-        && checked["ok"].as_bool() == Some(true)
-        && let Some(ip) = checked["ip"].as_str().filter(|s| !s.is_empty())
     {
-        out["ip"] = Value::String(ip.to_string());
+        if is_stopped() {
+            return Ok(stopped_value(load_saved().mode));
+        }
+        if checked["ok"].as_bool() == Some(true)
+            && let Some(ip) = checked["ip"].as_str().filter(|s| !s.is_empty())
+        {
+            out["ip"] = Value::String(ip.to_string());
+        }
     }
     let mode = out["mode"].as_str().map(ToOwned::to_owned).unwrap_or_else(|| load_saved().mode);
     let msg = note_text(&mode, &out);
