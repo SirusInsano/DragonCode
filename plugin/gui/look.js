@@ -86,7 +86,6 @@ function normalize(raw) {
             const n = Number(raw[key]);
             if (Number.isFinite(n)) out[key] = n;
         } else if (key === "bgPath") out[key] = normalizeBgPath(raw[key]);
-        else if (key === "bgFit") out[key] = raw[key] === "fit" ? "fit" : "fill";
         else out[key] = String(raw[key]);
     }
     return out;
