@@ -493,6 +493,57 @@ function personalizationPage(view, env) {
                     (hex) => actions.toggleLook({ textColor: hex }),
                     () => actions.toggleLook({ textColor: "" })),
             ]),
+        group(ui, "inf-wall", "Wallpaper · Desktop",
+            "Subtle overlay image over the interface. Choose a local PNG or JPEG up to 11 MiB.", [
+                block(ui, "inf-wall-content", [
+                    ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, [
+                        button(ui, "wall-choose", state.wallPicking ? "Opening picker…" : look.bgPath ? "Change image…" : "Choose image…", {
+                            variant: "primary",
+                            disabled: !!state.wallPicking,
+                            onPress: () => actions.chooseWallpaper(),
+                        }),
+                        button(ui, "wall-clear", "Clear", {
+                            disabled: !look.bgPath && state.wallOpacity === 0,
+                            onPress: () => actions.saveWallpaper(""),
+                        }),
+                    ]),
+                    ui.text(look.bgPath || "No image selected", {
+                        size: 12,
+                        color: look.bgPath ? tc(ui, "base") : tc(ui, "weak"),
+                        selectable: !!look.bgPath,
+                        wrap: true,
+                    }),
+                    ...(state.wallImage ? [ui.image({
+                        src: state.wallImage.src,
+                        w: "full",
+                        h: 140,
+                        fit: look.bgFit === "fit" ? "contain" : "cover",
+                        preview: false,
+                    })] : []),
+                    ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, ["fill", "fit"].map((mode) =>
+                        button(ui, "wall-scale-" + mode, mode === "fill" ? "Cover" : "Fit", {
+                            pressed: look.bgFit === mode,
+                            disabled: !look.bgPath,
+                            onPress: () => actions.toggleLook({ bgFit: mode }),
+                        }))),
+                    ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, [0, 10, 20, 35].map((n) =>
+                        button(ui, "wall-opacity-" + n, n ? n + "%" : "Off", {
+                            pressed: state.wallOpacity === n,
+                            disabled: !look.bgPath && n !== 0,
+                            onPress: () => actions.wallOpacity(n),
+                        }))),
+                    ui.text(
+                        state.hostLookOk === false
+                            ? state.hostLookNote
+                            : state.wallMessage || state.hostLookNote || "Choose an image and set the overlay opacity.",
+                        {
+                            size: 12,
+                            color: state.hostLookOk === false ? tc(ui, "danger") : tc(ui, "weak"),
+                            wrap: true,
+                        },
+                    ),
+                ]),
+            ]),
         group(ui, "inf-pers-look", "Backup & reset", "", [
             block(ui, "inf-look-blk", [
                 multilineField(ui, {
