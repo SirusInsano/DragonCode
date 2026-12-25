@@ -344,6 +344,45 @@ type CleanTrailingResult = {
   outcome: CleanupOutcome
   reverted: boolean
   pendingResume: boolean
+  burnedAfterResume: boolean
+}
+
+function errorIsFreeLimit(err: unknown): boolean {
+  const rec = asRecord(err)
+  if (!rec) return false
+  const ty = typeof rec.type === "string" ? rec.type.toLowerCase() : ""
+  if (ty.includes("free-limit")) return true
+  const name = typeof rec.name === "string" ? rec.name.toLowerCase() : ""
+  if (name.includes("freeusagelimit")) return true
+  const msg = typeof rec.message === "string" ? rec.message.toLowerCase() : ""
+  const data = asRecord(rec.data)
+  const dataMsg = typeof data?.message === "string" ? data.message.toLowerCase() : ""
+  return (
+    msg.includes("free usage limit") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    dataMsg.includes("free usage limit") ||
+    dataMsg.includes("rate limit") ||
+    dataMsg.includes("too many requests")
+  )
+}
+
+function barrenResumeHitLimit(msgsAsc: ReadonlyArray<unknown>, targetId: string): boolean {
+  const pos = msgsAsc.findIndex((raw) => {
+    const rec = asRecord(raw)
+    if (!rec) return false
+    const m = asRecord(rec.info) ?? rec
+    return m.id === targetId
+  })
+  if (pos < 0) return false
+  for (let i = pos + 1; i < msgsAsc.length; i++) {
+    const rec = asRecord(msgsAsc[i])
+    if (!rec) continue
+    const m = asRecord(rec.info) ?? rec
+    const ty = typeof m.type === "string" ? m.type : typeof m.role === "string" ? m.role : ""
+    if ((ty === "assistant" || ty === "idle") && errorIsFreeLimit(m.error)) return true
+  }
+  return false
 }
 
 /** Exact port of `clean_trailing_retries` from `infinite-core/src/engine/probe.rs`, with idle wait and 409 retry. */
@@ -352,8 +391,18 @@ async function cleanTrailingRetries(
   cancelled?: () => boolean,
 ): Promise<CleanTrailingResult> {
   const aborted = () => cancelled?.() === true
-  const cancelledResult: CleanTrailingResult = { outcome: "cancelled", reverted: false, pendingResume: false }
-  const failedResult: CleanTrailingResult = { outcome: "failed", reverted: false, pendingResume: false }
+  const cancelledResult: CleanTrailingResult = {
+    outcome: "cancelled",
+    reverted: false,
+    pendingResume: false,
+    burnedAfterResume: false,
+  }
+  const failedResult: CleanTrailingResult = {
+    outcome: "failed",
+    reverted: false,
+    pendingResume: false,
+    burnedAfterResume: false,
+  }
   if (aborted()) return cancelledResult
   const svc = await readServiceInfo()
   if (aborted()) return cancelledResult
@@ -389,11 +438,14 @@ async function cleanTrailingRetries(
       console.warn(`[infinite] message read for ${sessionID} returned an invalid body`)
       return failedResult
     }
-    if (rawMsgs.length === 0) return { outcome: "ok", reverted: false, pendingResume: false }
+    if (rawMsgs.length === 0) {
+      return { outcome: "ok", reverted: false, pendingResume: false, burnedAfterResume: false }
+    }
     const ordered = rawMsgs.slice().reverse()
     const pendingResume = hasTrailingPendingAutoResume(ordered)
     const targetId = findTrailingBarrenResumeId(ordered)
-    if (!targetId) return { outcome: "ok", reverted: false, pendingResume }
+    if (!targetId) return { outcome: "ok", reverted: false, pendingResume, burnedAfterResume: false }
+    const burnedAfterResume = barrenResumeHitLimit(ordered, targetId)
 
     let staged = false
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -419,9 +471,18 @@ async function cleanTrailingRetries(
       }
       await stageRes.body?.cancel().catch(() => {})
       console.warn(`[infinite] revert/stage failed for ${sessionID} (${targetId}): HTTP ${stageRes.status}`)
-      return { outcome: stageRes.status === 409 ? "active" : "failed", reverted: false, pendingResume }
+      return {
+        outcome: stageRes.status === 409 ? "active" : "failed",
+        reverted: false,
+        pendingResume,
+        burnedAfterResume: false,
+      }
     }
-    if (!staged) return aborted() ? cancelledResult : { outcome: "failed", reverted: false, pendingResume }
+    if (!staged) {
+      return aborted()
+        ? cancelledResult
+        : { outcome: "failed", reverted: false, pendingResume, burnedAfterResume: false }
+    }
 
     if (aborted()) return cancelledResult
     const commitRes = await fetch(`${baseUrl}/revert/commit`, {
@@ -434,15 +495,108 @@ async function cleanTrailingRetries(
     if (commitRes.ok) {
       await commitRes.body?.cancel().catch(() => {})
       console.log(`[infinite] reverted barren retry turns from ${targetId} in ${sessionID}`)
-      return { outcome: "ok", reverted: true, pendingResume: false }
+      return { outcome: "ok", reverted: true, pendingResume: false, burnedAfterResume }
     }
     await commitRes.body?.cancel().catch(() => {})
     console.warn(`[infinite] revert/commit failed for ${sessionID}: HTTP ${commitRes.status}`)
-    return { outcome: "failed", reverted: false, pendingResume }
+    return { outcome: "failed", reverted: false, pendingResume, burnedAfterResume: false }
   } catch (error) {
     if (aborted()) return cancelledResult
     console.warn(`[infinite] cleanTrailingRetries failed for ${sessionID}`, error)
     return failedResult
+  }
+}
+
+const AUTO_COMPACT_COOLDOWN_MS = 5 * 60_000
+const compactHistory = new Map<string, number>()
+
+type CompactPolicy = { mode: "disabled" } | { mode: "any" } | { mode: "min"; tokens: number }
+
+function autoCompactPolicy(): CompactPolicy {
+  const raw = process.env.OPENCODE_INFINITE_COMPACT_TOKENS?.trim()
+  if (!raw) return { mode: "any" }
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return { mode: "any" }
+  if (n === 0) return { mode: "disabled" }
+  return { mode: "min", tokens: Math.floor(n) }
+}
+
+function sessionNeedsCompact(messagesDesc: unknown[], policy: CompactPolicy): number | null {
+  if (policy.mode === "disabled") return null
+  const minTokens = policy.mode === "min" ? policy.tokens : 1
+  for (const raw of messagesDesc) {
+    const msg = asRecord(raw)
+    if (!msg) continue
+    const ty = typeof msg.type === "string" ? msg.type : ""
+    if (ty === "idle" || ty === "synthetic") continue
+    if (ty === "compaction") return null
+    if (ty === "assistant") {
+      const tok = asRecord(msg.tokens)
+      const cache = asRecord(tok?.cache)
+      const input = typeof tok?.input === "number" ? tok.input : 0
+      const read = typeof cache?.read === "number" ? cache.read : 0
+      const write = typeof cache?.write === "number" ? cache.write : 0
+      const total = input + read + write
+      if (total <= 0) continue
+      return total >= minTokens ? total : null
+    }
+  }
+  return null
+}
+
+async function maybeCompactBeforeResume(sessionID: string, cancelled?: () => boolean): Promise<boolean> {
+  const policy = autoCompactPolicy()
+  if (policy.mode === "disabled" || cancelled?.()) return false
+  const now = Date.now()
+  for (const [id, at] of compactHistory) {
+    if (now - at >= AUTO_COMPACT_COOLDOWN_MS) compactHistory.delete(id)
+  }
+  const prev = compactHistory.get(sessionID)
+  if (prev !== undefined && now - prev < AUTO_COMPACT_COOLDOWN_MS) return false
+  const svc = await readServiceInfo()
+  if (!svc || cancelled?.()) return false
+  const headers: Record<string, string> = {}
+  if (svc.auth) headers["Authorization"] = svc.auth
+  const baseUrl = `${svc.url}/api/session/${encodeURIComponent(sessionID)}`
+  try {
+    const res = await fetch(`${baseUrl}/message?limit=15&order=desc`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return false
+    }
+    const json = (await res.json().catch(() => undefined)) as unknown
+    const payload = asRecord(json)
+    const msgs = Array.isArray(json) ? json : Array.isArray(payload?.data) ? (payload.data as unknown[]) : []
+    if (cancelled?.()) return false
+    const tokens = sessionNeedsCompact(msgs, policy)
+    if (tokens === null || cancelled?.()) return false
+    const k = Math.round(tokens / 1000)
+    console.log(
+      `[infinite] resume hit limit right away (~${k}k tokens) in ${sessionID} - compacting after IP switch`,
+    )
+    compactHistory.set(sessionID, Date.now())
+    const compactRes = await fetch(`${baseUrl}/compact`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!compactRes.ok) {
+      await compactRes.body?.cancel().catch(() => {})
+      console.warn(`[infinite] auto-compact failed for ${sessionID}: HTTP ${compactRes.status}`)
+      return false
+    }
+    await compactRes.body?.cancel().catch(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 1_200))
+    if (cancelled?.()) return true
+    await waitForSessionIdle(svc, sessionID, 60_000, cancelled)
+    return true
+  } catch (error) {
+    if (!cancelled?.()) console.warn(`[infinite] auto-compact error for ${sessionID}`, error)
+    return false
   }
 }
 
@@ -1005,6 +1159,13 @@ export default Plugin.define({
                   console.log(`[infinite] skipped duplicate auto-resume for ${sessionID}: continue already queued`)
                   return
                 }
+                if (cleaned.reverted && cleaned.burnedAfterResume) {
+                  await maybeCompactBeforeResume(
+                    sessionID,
+                    () => isCancelled() || stopRequested(gate) || sharedStopState().stopped,
+                  )
+                }
+                if (isCancelled() || (await refreshStopGate()) || stopRequested(gate)) return
                 if (options.autoResumeGoal) {
                   const paused = await isGoalPausedByFreeLimit(sessionID)
                   if (isCancelled() || stopRequested(gate)) return

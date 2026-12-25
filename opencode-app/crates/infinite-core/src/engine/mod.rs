@@ -2980,7 +2980,7 @@ pub async fn restore_warp_client_mode() {
 
 /// Reverts trailing barren resume/"continue" attempts before sending another resume.
 pub async fn clean_trailing_retries(session_id: String) -> Result<Value, String> {
-    Ok(Value::Bool(clean_trailing_retries_impl(&session_id).await))
+    Ok(Value::Bool(clean_trailing_retries_impl(&session_id).await.reverted))
 }
 
 #[cfg(test)]
