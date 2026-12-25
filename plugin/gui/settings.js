@@ -562,7 +562,7 @@ function personalizationPage(view, env) {
                         src: state.wallImage.src,
                         w: "full",
                         h: 140,
-                        fit: look.bgFit === "fit" ? "contain" : "cover",
+                        fit: "contain",
                         preview: false,
                     })] : []),
                     ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, ["fill", "fit"].map((mode) =>

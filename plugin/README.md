@@ -133,8 +133,9 @@ file (up to 11 MiB) with **Choose image…**. The native file picker saves the p
 look file (`%APPDATA%\rune-opencode\infinite\infinite-look.json`, stable channel
 `%APPDATA%\rune-opencode.stable\infinite\infinite-look.json`) and turns the Desktop overlay on at
 20%. Drag the opacity slider (0-60%) to change the overlay strength, **Cover**/**Fit** to
-change scaling, and **Clear** to remove the image and hide the overlay. Choosing a new image
-starts on **Fit** so the whole image is visible. The overlay is painted
+change how the desktop overlay scales, and **Clear** to remove the image and hide the overlay.
+The settings preview always shows the whole image, and choosing a new image starts the overlay
+on **Fit**. The overlay is painted
 above the interface via the `window.overlay` slot, so it works on top of any host theme; keep the
 opacity low so the interface stays readable. The sidecar must support
 `GET /look/wallpaper-data`.
