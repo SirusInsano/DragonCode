@@ -1757,6 +1757,13 @@ fn local_status(mode: &str) -> Value {
 /// * clicked twice quickly → the newest click wins, the stale one returns `superseded` instead of
 ///   opening a second tunnel on the port the new mode needs.
 pub async fn switch_mode(next: String) -> Result<Value, String> {
+    switch_mode_inner(next, true).await
+}
+
+/// Auto's own route switches run inside a rotation that owns a cancel token. Bumping the token
+/// there made `rotate_until_answer_from` / the watch loop see their own hand-off as a user cancel
+/// and abandon a live fallback, so only explicit user switches cancel rotations.
+async fn switch_mode_inner(next: String, cancel_active_rotation: bool) -> Result<Value, String> {
     let started = Instant::now();
     let next = next.trim().to_ascii_uppercase();
     let mode = if next.is_empty() { "NONE".to_string() } else { next };
@@ -1771,7 +1778,7 @@ pub async fn switch_mode(next: String) -> Result<Value, String> {
     let previous = load_saved().mode;
     // A watch wait or rotation loop belongs to the route being left (or to a route that NONE
     // removes entirely). Cancel it before the switch so its frozen countdown cannot outlive it.
-    if mode == "NONE" || mode != previous {
+    if cancel_active_rotation && (mode == "NONE" || mode != previous) {
         cancel_rotation();
     }
     // For NONE, "live" is the opposite question: is there anything left to put down?
@@ -2207,14 +2214,20 @@ pub(crate) async fn rotate_until_answer_from(
     }
     let rotated = net["ok"].as_bool() == Some(true);
     if !rotated {
-        net["mode"] = Value::String(if before.is_empty() { "WARP".into() } else { before });
+        net["mode"] = Value::String(if before.is_empty() { "WARP".into() } else { before.clone() });
         if net["rateLimited"].as_bool() == Some(true) {
             if load_saved().auto_route
                 && let Some(command) = cli_command()
                 && let Some(next) = auto_next(&command).await
             {
-                return Ok(next);
+                if next["ok"].as_bool() == Some(true)
+                    || next["superseded"].as_bool() == Some(true)
+                    || next["stopped"].as_bool() == Some(true)
+                {
+                    return Ok(next);
+                }
             }
+            net["tries"] = Value::from((base + 1) as u64);
             return Ok(net);
         }
     }
@@ -2270,26 +2283,13 @@ pub(crate) async fn rotate_until_answer_from(
                 continue;
             }
         }
-        if route_is_spent(fails, limit_streak, load_saved().auto_route) {
-            if !forever {
-                break;
-            }
-            if let Some(next) = auto_next(&command).await {
-                if next["superseded"].as_bool() == Some(true) {
-                    return Ok(next);
-                }
-                if next["ok"].as_bool() == Some(true) {
-                    net = next;
-                    state = "ok".to_string();
-                    break;
-                }
-            }
-            fails = 0;
-            limit_streak = 0;
-            if cancellable_sleep(Duration::from_secs(1), Some(cancel_at)).await {
-                return Ok(stopped_value(load_saved().mode));
-            }
-            continue;
+        // A fixed budget belongs to the route the person set (or Auto's current route): spending
+        // the remaining attempts is how a transient failure or a run of limited exits still gets
+        // searched. Only an unlimited loop hands over early, and even then the hand-off below is
+        // the single place that changes route -- calling auto_next from inside the loop used to
+        // cancel the rotation it was running in.
+        if forever && route_is_spent(fails, limit_streak, load_saved().auto_route) {
+            break;
         }
         let cur_mode = load_saved().mode;
         let mode_lbl = probe::mode_label(&cur_mode);
@@ -2332,7 +2332,12 @@ pub(crate) async fn rotate_until_answer_from(
                 if load_saved().auto_route
                     && let Some(next) = auto_next(&command).await
                 {
-                    return Ok(next);
+                    if next["ok"].as_bool() == Some(true)
+                        || next["superseded"].as_bool() == Some(true)
+                        || next["stopped"].as_bool() == Some(true)
+                    {
+                        return Ok(next);
+                    }
                 }
                 net["mode"] = Value::String(load_saved().mode);
                 net["tries"] = Value::from(tries as u64);
@@ -2380,19 +2385,23 @@ pub(crate) async fn rotate_until_answer_from(
         && let Some(next) = auto_next(&command).await
     {
         net = next;
-        if net["superseded"].as_bool() == Some(true) {
+        if net["superseded"].as_bool() == Some(true) || net["stopped"].as_bool() == Some(true) {
             return Ok(net);
         }
-        let said = net["message"].as_str().unwrap_or_default().to_string();
-        net["message"] = Value::String(format!(
-            "Auto: {} had no clean address, so {} took over. {said}",
-            probe::mode_label(&spent),
-            probe::mode_label(&load_saved().mode)
-        ));
-        net["checked"] = Value::Bool(true);
-        net["mode"] = Value::String(load_saved().mode);
-        return Ok(net);
+        if net["ok"].as_bool() == Some(true) {
+            let said = net["message"].as_str().unwrap_or_default().to_string();
+            net["message"] = Value::String(format!(
+                "Auto: {} had no clean address, so {} took over. {said}",
+                probe::mode_label(&spent),
+                probe::mode_label(&load_saved().mode)
+            ));
+            net["checked"] = Value::Bool(true);
+            net["mode"] = Value::String(load_saved().mode);
+            return Ok(net);
+        }
     }
+    let final_ok = state == "ok";
+    net["ok"] = Value::Bool(final_ok);
     net["checked"] = Value::Bool(true);
     net["tries"] = Value::from(tries as u64);
     let label = net["message"].as_str().unwrap_or_default().to_string();
@@ -2408,8 +2417,12 @@ pub(crate) async fn rotate_until_answer_from(
         _ => format!("{label} — the new address could not be tested."),
     });
     if state == "limit" {
-        net["ok"] = Value::Bool(false);
         net["limited"] = Value::Bool(true);
+    }
+    if !final_ok {
+        // A rotation that was never proven to answer must not look like success: callers use
+        // `ok` to decide whether it is safe to wake a chat on this exit.
+        net["limited"] = Value::Bool(state == "limit" || net["limited"].as_bool() == Some(true));
     }
     net["mode"] = Value::String(load_saved().mode);
     Ok(net)
@@ -2442,7 +2455,7 @@ pub async fn auto_connect() -> Result<Value, String> {
             if stop_changed(stop_gen) {
                 return Ok(stopped_value(load_saved().mode));
             }
-            let mut v = switch_mode(mode.into()).await?;
+            let mut v = switch_mode_inner(mode.into(), false).await?;
             if stop_changed(stop_gen) {
                 return Ok(stopped_value(load_saved().mode));
             }
@@ -2470,7 +2483,7 @@ pub async fn auto_connect() -> Result<Value, String> {
         // tried (it may still answer later), and never persist NONE — the gate goes direct only in
         // NONE, so landing there would leak the real address.
         if entry_mode != "NONE" {
-            let back = switch_mode(entry_mode.clone()).await?;
+            let back = switch_mode_inner(entry_mode.clone(), false).await?;
             if stop_changed(stop_gen) {
                 return Ok(stopped_value(load_saved().mode));
             }
@@ -2486,7 +2499,7 @@ pub async fn auto_connect() -> Result<Value, String> {
             "mode": load_saved().mode,
         }));
     }
-    let mut v = switch_mode("NONE".into()).await?;
+    let mut v = switch_mode_inner("NONE".into(), false).await?;
     if stop_changed(stop_gen) {
         return Ok(stopped_value(load_saved().mode));
     }
@@ -2512,7 +2525,7 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
         if stop_changed(stop_gen) {
             return Some(stopped_value(load_saved().mode));
         }
-        let Ok(v) = switch_mode((*mode).into()).await else {
+        let Ok(v) = switch_mode_inner((*mode).into(), false).await else {
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
@@ -2537,7 +2550,7 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
     if stop_changed(stop_gen) {
         return Some(stopped_value(load_saved().mode));
     }
-    let _ = switch_mode(current).await;
+    let _ = switch_mode_inner(current, false).await;
     if stop_changed(stop_gen) {
         return Some(stopped_value(load_saved().mode));
     }
@@ -2898,6 +2911,12 @@ pub fn find_trailing_barren_resume_id(msgs: Vec<Value>) -> Result<Option<String>
 /// Port of `resumeSession` (`infinite.ts:1727`).
 pub async fn resume_session(session_id: String) -> Result<Value, String> {
     resume_session_impl(session_id).await
+}
+
+/// Returns `true` once if the last `resume_session` aborted because compaction hit
+/// `provider.free-limit`; the watch loop then re-queues the chat for another rotation.
+pub(crate) fn take_compact_limit_failure(session_id: &str) -> bool {
+    probe::take_compact_limit_failure(session_id)
 }
 
 /// Port of `decide` (`infinite.ts:1754`).

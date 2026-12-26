@@ -178,6 +178,9 @@ struct WatchState {
 
 /// How long a failed rotation waits before it is tried again for chats still waiting.
 const LIMIT_RETRY_MS: u64 = 180_000;
+/// Upper bound for a WARP HTTP 429 cooldown wait. Waiting the real cooldown (instead of probing
+/// three times while registration is still refused) is what lets the retry after it rotate again.
+const WARP_COOLDOWN_WAIT_MAX_MS: u64 = 16 * 60_000;
 /// Automatic retries in a row; after that only a new limit event or the person starts another.
 const LIMIT_RETRIES: u32 = 3;
 
@@ -1176,7 +1179,6 @@ async fn await_rotation_turn(
                 return RetryStep::Stop;
             }
             let opts = get_options().unwrap_or(Value::Null);
-            let auto_route = opts["autoRoute"].as_bool().unwrap_or(false);
             let mode = get_mode()
                 .ok()
                 .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -1204,7 +1206,10 @@ async fn await_rotation_turn(
                 return RetryStep::Stop;
             };
             if is_limit_reason(why) {
-                let warp_rem_ms = if mode == "WARP" && !auto_route {
+                // Auto keeps WARP as the active route while it is selected, so the cooldown guard
+                // must look at the route, not at autoRoute: otherwise Auto retries WARP during the
+                // HTTP 429 block and burns its retry budget on attempts that never reach rotate.
+                let warp_rem_ms = if mode == "WARP" {
                     super::engine::warp_registration_blocked_remaining_ms()
                 } else {
                     0
@@ -1478,7 +1483,7 @@ async fn trigger_rotate_async(
         let wait_ms = if rate_limited && cur_mode == "WARP" {
             let rem = super::engine::warp_registration_blocked_remaining_ms();
             if rem > 0 {
-                rem.min(LIMIT_RETRY_MS)
+                rem.min(WARP_COOLDOWN_WAIT_MAX_MS)
             } else {
                 LIMIT_RETRY_MS
             }
@@ -1486,17 +1491,25 @@ async fn trigger_rotate_async(
             LIMIT_RETRY_MS
         };
         let again = update_watch_state(stop_gen, cancel_at, |g| {
-            g.attempt_base = if forever {
+            g.attempt_base = if forever && !rate_limited {
                 r["tries"].as_i64().unwrap_or(base).max(base)
             } else {
-                0
+                base
             };
-            let again = should_retry(&r, !pending_is_empty(), g.retries, forever);
-            if again {
+            // A refused WARP registration during Cloudflare's cooldown did not spend a rotation
+            // attempt. Wait out the cooldown and try again without counting it against the three
+            // automatic retries, or the watch gives up while the real attempt is still ahead.
+            let again = if rate_limited {
+                !pending_is_empty()
+                    && r["superseded"].as_bool() != Some(true)
+                    && r["stopped"].as_bool() != Some(true)
+            } else {
+                should_retry(&r, !pending_is_empty(), g.retries, forever)
+            };
+            if again && !rate_limited {
                 g.retries += 1;
-                g.cooldown_until = now_ms() + wait_ms as f64;
-                g.cooldown_mode = cur_mode.clone();
-            } else if rate_limited {
+            }
+            if rate_limited || again {
                 g.cooldown_until = now_ms() + wait_ms as f64;
                 g.cooldown_mode = cur_mode.clone();
             }
@@ -1631,6 +1644,26 @@ async fn trigger_rotate_async(
                 let _ = set_sidecar(Some(url), pass);
             }
             if resume_session(sid.clone()).await.unwrap_or(Value::Bool(false)).as_bool() == Some(true) {
+                woke = true;
+                break;
+            }
+            // The resume stopped because compaction failed on the free limit: the IP was burned
+            // by that compaction attempt, so keep the chat queued and rotate again shortly instead
+            // of dropping it as if resume had simply failed.
+            if super::engine::take_compact_limit_failure(&sid) {
+                if !stop_changed(stop_gen) {
+                    let _ = pending_insert_for(&sid, stop_gen);
+                    let _ = mark_limit_waiting_session_gated(&sid, stop_gen);
+                    spawn_retry_later(
+                        Arc::clone(&sidecar_url),
+                        Arc::clone(&restart_sidecar),
+                        Arc::clone(&on_update),
+                        Arc::clone(&_command_cli),
+                        rotate_cancel_token(),
+                        stop_gen,
+                        1_500,
+                    );
+                }
                 woke = true;
                 break;
             }

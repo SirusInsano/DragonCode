@@ -799,6 +799,7 @@ pub async fn dispatch(
             };
             eng::clear_stop();
             if mode == "AUTO" {
+                eng::cancel_rotation();
                 if let Err(e) = eng::set_auto_route(true) {
                     return err(e);
                 }
@@ -918,7 +919,24 @@ pub async fn dispatch(
         }
         ("POST", "/auto-connect") => {
             eng::clear_stop();
-            match eng::auto_connect().await {
+            eng::cancel_rotation();
+            // Auto already running on a route used to answer from `switch_mode` Noop: same route,
+            // same exit, no new IP. "Fix connection" in Auto has to rotate and verify a fresh exit
+            // instead of reporting the limited address as ready.
+            let auto_route = eng::get_options()
+                .ok()
+                .and_then(|o| o["autoRoute"].as_bool())
+                == Some(true);
+            let mode = eng::get_mode()
+                .ok()
+                .and_then(|m| m.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default();
+            let res = if auto_route && !mode.is_empty() && mode != "NONE" {
+                eng::new_ip().await
+            } else {
+                eng::auto_connect().await
+            };
+            match res {
                 Ok(v) => {
                     record_result("AUTO", &v);
                     ok(clean(v))
