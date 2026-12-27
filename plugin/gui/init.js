@@ -13,9 +13,12 @@ const lookMod = require("./look");
 const settings = require("./settings");
 const statusView = require("./status");
 const themes = require("./themes");
+const updateMod = require("./update");
 
 const POLL_MS = 4000;
 const EXTRAS_EVERY = 4; // polls between token/history refreshes (~16 s)
+const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
+const UPDATE_RETRY_MS = 5 * 60 * 1000;
 
 module.exports = plugin.defineWindow((ctx) => {
     const Store = ctx.GetService("Store");
@@ -31,6 +34,12 @@ module.exports = plugin.defineWindow((ctx) => {
         Workspace = ctx.GetService("Workspace");
     } catch {
         Workspace = null;
+    }
+    let Process = null;
+    try {
+        Process = ctx.GetService("Process");
+    } catch {
+        Process = null;
     }
     // The control API wants a bearer token this half cannot read from disk, so it comes from the
     // server plugin over RPC. The first control call waits for it; a failed fetch is retried by the
@@ -107,6 +116,14 @@ module.exports = plugin.defineWindow((ctx) => {
         wallImage: null,
         wallMessage: "",
         wallPicking: false,
+        update: {
+            status: "idle",
+            available: false,
+            version: "",
+            sha256: "",
+            error: "",
+            message: "",
+        },
         actionMessage: "",
         actionOk: true,
         lockHolder: "",
@@ -134,6 +151,9 @@ module.exports = plugin.defineWindow((ctx) => {
     let pollFailures = 0;
     let loadQueue = Promise.resolve();
     let timer = null;
+    let updateTimer = null;
+    let updateChecking = false;
+    let lastUpdateCheck = 0;
     let themeChangedOff = null;
     let lookChangedOff = null;
 
@@ -290,6 +310,90 @@ module.exports = plugin.defineWindow((ctx) => {
 
     actions.toast = toast;
 
+    // Checks the signed plugin-update manifest on GitLab. Failures are kept out of the UI
+    // (version row only) and never offer an update unless the RSA signature verifies.
+    actions.checkUpdate = async (force) => {
+        if (state.disposed || updateChecking) return;
+        if (state.update.status === "installing" || state.update.status === "installed") return;
+        const now = Date.now();
+        if (!force && now - lastUpdateCheck < UPDATE_RETRY_MS) return;
+        lastUpdateCheck = now;
+        updateChecking = true;
+        try {
+            const res = await updateMod.checkForUpdate(ctx.GetService("Http"), updateMod.VERSION);
+            if (state.disposed) return;
+            if (!res || !res.ok) {
+                state.update.error = String((res && res.error) || "update check failed");
+                state.update.status = state.update.available ? "available" : "error";
+            } else if (res.available) {
+                state.update.status = "available";
+                state.update.available = true;
+                state.update.version = res.version;
+                state.update.sha256 = res.sha256;
+                state.update.error = "";
+            } else {
+                state.update.status = "current";
+                state.update.available = false;
+                state.update.version = "";
+                state.update.sha256 = "";
+                state.update.error = "";
+            }
+            changed.Fire();
+        } catch (error) {
+            if (state.disposed) return;
+            state.update.error = hostLookError(error);
+            state.update.status = state.update.available ? "available" : "error";
+            changed.Fire();
+        } finally {
+            updateChecking = false;
+        }
+    };
+
+    actions.installUpdate = () => {
+        if (state.disposed) return;
+        const upd = state.update;
+        if (upd.status === "installing" || upd.status === "installed" || !upd.available || !upd.version || !upd.sha256) return;
+        if (!Process || typeof Process.Spawn !== "function") {
+            upd.error = "host Process service is unavailable";
+            toast("Update could not start: the app has no Process service.", "error");
+            changed.Fire();
+            return;
+        }
+        const target = upd.version;
+        try {
+            const handle = updateMod.startUpdate(Process, target, upd.sha256);
+            upd.status = "installing";
+            upd.error = "";
+            upd.message = "Downloading and installing v" + target;
+            changed.Fire();
+            toast("Updating to v" + target + ". Restart OpenCode when it finishes.");
+            if (handle && handle.Exited && typeof handle.Exited.Connect === "function") {
+                handle.Exited.Connect((exit) => {
+                    if (state.disposed) return;
+                    const code = exit && typeof exit.code === "number" ? exit.code : -1;
+                    if (code === 0) {
+                        state.update.status = "installed";
+                        state.update.available = false;
+                        state.update.message = "v" + target + " installed. Restart OpenCode to use it.";
+                        toast("v" + target + " installed. Restart OpenCode to use it.");
+                    } else {
+                        state.update.status = "available";
+                        const why = exit && exit.error ? String(exit.error) : "exit code " + code;
+                        state.update.error = "update failed (" + why + ")";
+                        state.update.message = "";
+                        toast("Update failed (" + why + "). See %TEMP%\\opencode-infinite-update.log", "error");
+                    }
+                    changed.Fire();
+                });
+            }
+        } catch (error) {
+            upd.status = "available";
+            upd.error = hostLookError(error);
+            toast("Update could not start: " + hostLookError(error), "error");
+            changed.Fire();
+        }
+    };
+
     function refreshSettingsTab(tab) {
         if (tab === "personalization") void actions.loadHostLook();
         else if (tab === "providers") void actions.providersLoad();
@@ -308,6 +412,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         state.settingsTab = tab;
         refreshSettingsTab(tab);
+        void actions.checkUpdate();
         Dialog.Open("settings");
         changed.Fire();
     };
@@ -1262,7 +1367,9 @@ module.exports = plugin.defineWindow((ctx) => {
     function version() {
         const th = state.theme ? `${state.theme.id || ""}:${state.theme.scheme || ""}` : "";
         const wall = `${state.wallOpacity}:${state.wallImage ? state.wallImage.path : ""}:${state.wallMessage}:${state.wallPicking ? 1 : 0}`;
-        return `${changed.Version()}:${state.pollCount}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}:${wall}`;
+        const upd = state.update || {};
+        const updateKey = `${upd.status || ""}:${upd.available ? 1 : 0}:${upd.version || ""}`;
+        return `${changed.Version()}:${state.pollCount}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}:${wall}:${updateKey}`;
     }
 
     function ink(look) {
@@ -1460,6 +1567,10 @@ module.exports = plugin.defineWindow((ctx) => {
         if (timer) {
             clearInterval(timer);
             timer = null;
+        }
+        if (updateTimer) {
+            clearInterval(updateTimer);
+            updateTimer = null;
         }
         try {
             if (typeof themeChangedOff === "function") themeChangedOff();
@@ -1941,6 +2052,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 polling = false;
             });
     }, POLL_MS);
+
+    updateTimer = setInterval(() => {
+        void actions.checkUpdate(true);
+    }, UPDATE_CHECK_MS);
+    void actions.checkUpdate(true);
 
     loadQueue = loadQueue
         .catch(() => null)

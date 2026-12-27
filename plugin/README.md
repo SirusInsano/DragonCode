@@ -66,6 +66,19 @@ Options:
 `install-release.ps1` also accepts `-Version <x.y.z>` and `-InstallDir <path>`; the default install
 folder is `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`.
 
+### Updates
+
+The settings sidebar shows the installed plugin version under the navigation groups. When a newer
+release is announced by the signed `plugin-update.json` manifest on `main`, an **Update** button
+appears to its right. The manifest is verified against the RSA-3072 public key compiled into
+`gui/update.js`; a missing or invalid signature hides the button. Clicking Update starts a fixed
+PowerShell job that downloads the archive from the pinned GitLab package URL, verifies its SHA-256
+against the signed manifest, stages the release in
+`%LOCALAPPDATA%\Programs\opencode-infinite-plugin\versions\<version>`, and runs the bundled
+`install.ps1 -SkipBuild` to switch the `opencode.json` registration. Restart OpenCode when the job
+finishes to load the new version. The private signing key is maintained offline and is not part of
+this repository; see `scripts/sign-update.mjs` and [docs/build.md](../docs/build.md#plugin-release).
+
 ### From a clone of this repository (builds the sidecar with Cargo)
 
 ```powershell

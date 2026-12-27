@@ -6,6 +6,7 @@
 const fmt = require("./format");
 const glass = require("./glass");
 const lookMod = require("./look");
+const updateMod = require("./update");
 
 const DEFAULT_AGENTS_MAX_CHARS = 750000;
 
@@ -264,6 +265,58 @@ function sidebar(ui, state, actions) {
         ui.text("Made by R1ch4rd and jekooo", { size: 11, color: tc(ui, "weak") }),
     ]);
 
+    const upd = state.update || {};
+    const currentVersion = "v" + updateMod.VERSION;
+    const updateAvailable = !!(upd.available && upd.version && upd.sha256);
+    let updateControl = null;
+    if (upd.status === "installed") {
+        updateControl = ui.text("Restart OpenCode", {
+            key: "inf-sb-update-state",
+            size: 11,
+            color: tc(ui, "weak"),
+            noWrap: true,
+            shrink: false,
+        });
+    } else if (upd.status === "installing") {
+        updateControl = ui.text("Updating...", {
+            key: "inf-sb-update-state",
+            size: 11,
+            color: tc(ui, "weak"),
+            noWrap: true,
+            shrink: false,
+        });
+    } else if (updateAvailable) {
+        updateControl = button(ui, "inf-sb-update", "Update", {
+            variant: "primary",
+            minW: 58,
+            help: "Download and install v" + upd.version + " from the signed GitLab release",
+            onPress: () => actions.installUpdate(),
+        });
+    }
+    const versionRow = ui.row(
+        {
+            key: "inf-sb-version-row",
+            w: "full",
+            px: 10,
+            pt: 4,
+            gap: 6,
+            align: "center",
+        },
+        [
+            ui.text(currentVersion, {
+                key: "inf-sb-version",
+                size: 11,
+                color: tc(ui, "weak"),
+                tabular: true,
+                noWrap: true,
+                grow: 1,
+                label: "Plugin version " + currentVersion,
+                help: updateAvailable ? "Plugin version " + currentVersion + "; v" + upd.version + " is available." : "Plugin version " + currentVersion,
+            }),
+            updateControl,
+        ].filter(Boolean),
+    );
+
     return glass.sidebarPanel(ui, "inf-settings-sidebar", [
         brand,
         glass.navGroup(ui, "inf-nav-conn", "Connection", [
@@ -282,6 +335,7 @@ function sidebar(ui, state, actions) {
         ], active, pick, _glassLook, _glassState),
         ui.box({ grow: 1, minH: 8 }),
         statusBadge,
+        versionRow,
     ], _glassLook, _glassState);
 }
 
