@@ -84,7 +84,7 @@ macOS packages can only be built on a Mac: electron-builder refuses to package f
 
 ## Plugin release
 
-The plugin is built from `plugin/` on `main` at the version in `plugin/package.json` and published under a `plugin-v<version>` tag, which does not trigger the desktop build pipeline:
+The plugin is built from `plugin/` on `main` at the version in `plugin/package.json` and published under a `plugin-v<version>` tag, which does not trigger the desktop build pipeline. Bump the same version in `plugin/package.json`, `plugin/gui/plugin.toml` and the `VERSION` constant in `plugin/gui/update.js`:
 
 ```powershell
 cd plugin\sidecar
@@ -93,7 +93,15 @@ cd ..\native\deepai-machine-rs
 cargo build --release --locked
 ```
 
-Stage `plugin/` with `sidecar\bin\infinite-sidecar.exe` and `native\deepai-machine-rs\deepai_machine_rs.node` (the release `deepai_machine_rs.dll` renamed), copy `wireproxy.exe` from `OpenCode Rune\resources\bin`, copy `OpenCode Rune\resources\tor\Tor` to `sidecar\bin\tor`, and copy the pinned, hash-verified `psiphon-tunnel-core.exe` (see `install.ps1`) to `sidecar\bin`; put `agents\` beside `plugin\` and pack `opencode-infinite-plugin-<version>.zip` with the binaries included so `install.ps1 -SkipBuild` stages nothing from the network. Add its SHA-256 line to `SHA256SUMS`, upload the archive with `PRIVATE-TOKEN` to `https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-plugin/<version>/opencode-infinite-plugin-<version>.zip`, then create the `plugin-v<version>` tag and the GitLab Release. `plugin/install-release.ps1` installs from that release.
+Stage `plugin/` with `sidecar\bin\infinite-sidecar.exe` and `native\deepai-machine-rs\deepai_machine_rs.node` (the release `deepai_machine_rs.dll` renamed), copy `wireproxy.exe` from `OpenCode Rune\resources\bin`, copy `OpenCode Rune\resources\tor\Tor` to `sidecar\bin\tor`, and copy the pinned, hash-verified `psiphon-tunnel-core.exe` (see `install.ps1`) to `sidecar\bin`; put `agents\` beside `plugin\` and pack `opencode-infinite-plugin-<version>.zip` with the binaries included so `install.ps1 -SkipBuild` stages nothing from the network.
+
+Sign the update manifest with the offline release key (kept at `~/.config/opencode-infinite/plugin-release-key.pem` by default, passed with `--key` or `OPENCODE_INFINITE_RELEASE_KEY`; never commit the private key). The script checks the key matches `PUBLIC_MODULUS_HEX` in `plugin/gui/update.js` and that the archive name and plugin versions agree:
+
+```powershell
+node plugin\scripts\sign-update.mjs --zip path\to\opencode-infinite-plugin-<version>.zip
+```
+
+That rewrites `plugin-update.json` and `plugin-update.json.sig` at the repository root; commit both with the release metadata. Add the archive SHA-256 line to `SHA256SUMS`, upload the archive with `PRIVATE-TOKEN` to `https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-plugin/<version>/opencode-infinite-plugin-<version>.zip`, then commit and push `main` (installed plugins read the signed manifest from `main`), create the `plugin-v<version>` tag and the GitLab Release. `plugin/install-release.ps1` installs from that release.
 
 ## Tests
 

@@ -235,6 +235,21 @@ function Install-Agents {
     if ($changed) { Step "Staged Auto JB presets in $target" }
 }
 
+function Test-InfinitePluginPath([string]$Path) {
+    if (-not $Path) { return $false }
+    $normalized = ($Path -replace '\\', '/').TrimEnd('/')
+    if ($normalized -imatch '/opencode-infinite-plugin/(plugin|versions/[^/]+/plugin)$') { return $true }
+    $dir = $Path -replace '/', '\'
+    $toml = Join-Path $dir 'gui\plugin.toml'
+    if (-not (Test-Path -LiteralPath $toml -PathType Leaf)) { return $false }
+    try {
+        $text = [IO.File]::ReadAllText($toml)
+        return [bool]([regex]::IsMatch($text, '(?m)^\s*id\s*=\s*"opencode-infinite"\s*$'))
+    } catch {
+        return $false
+    }
+}
+
 function Register-Plugin {
     $config = $env:OPENCODE_CONFIG
     if (-not $config) { $config = Join-Path $env:USERPROFILE '.config\opencode\opencode.json' }
@@ -257,20 +272,31 @@ function Register-Plugin {
     if ($cfg.PSObject.Properties.Name -contains 'plugins' -and $null -ne $cfg.plugins) {
         $existing = @($cfg.plugins)
     }
+    $kept = @()
     $already = $false
+    $replaced = $false
     foreach ($entry in $existing) {
-        if ($entry -is [string] -and ($entry -ieq $pluginPath -or $entry -ieq $pluginDir)) { $already = $true }
+        if ($entry -is [string]) {
+            $normalized = ($entry -replace '\\', '/').TrimEnd('/')
+            if ($normalized -ieq $pluginPath) { $already = $true; continue }
+            if (Test-InfinitePluginPath $entry) { $replaced = $true; continue }
+        }
+        $kept += $entry
     }
-    if (-not $already) {
-        $existing += $pluginPath
+    if (-not $already) { $kept += $pluginPath }
+    if (-not $already -or $replaced) {
         if ($cfg.PSObject.Properties.Name -contains 'plugins') {
-            $cfg.plugins = $existing
+            $cfg.plugins = $kept
         } else {
-            $cfg | Add-Member -NotePropertyName plugins -NotePropertyValue $existing
+            $cfg | Add-Member -NotePropertyName plugins -NotePropertyValue $kept
         }
         $json = $cfg | ConvertTo-Json -Depth 100 -Compress
         [IO.File]::WriteAllText($config, $json, (New-Object System.Text.UTF8Encoding($false)))
-        Step "Registered $pluginPath in $config"
+        if ($replaced) {
+            Step "Updated plugin registration to $pluginPath in $config"
+        } else {
+            Step "Registered $pluginPath in $config"
+        }
     } else {
         Step "Plugin already registered in $config"
     }
