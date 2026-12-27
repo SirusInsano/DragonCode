@@ -6,11 +6,13 @@
 // from inside that verified archive.
 // CommonJS: required by gui/init.js and gui/settings.js.
 
-const VERSION = "0.7.2";
+const VERSION = "0.8.0";
 const PROJECT_ID = "88367491";
 const MANIFEST_URL = "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/repository/files/plugin-update.json/raw?ref=main";
 const SIGNATURE_URL = "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/repository/files/plugin-update.json.sig/raw?ref=main";
 const ARCHIVE_BASE = "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/packages/generic/opencode-infinite-plugin";
+const RELEASES_URL = "https://gitlab.com/api/v4/projects/" + PROJECT_ID + "/releases/plugin-v";
+const RELEASE_WEB_BASE = "https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v";
 const PUBLIC_MODULUS_HEX =
     "f4ae86ad8c26b2d3b39e5adb118bbbf7a97373695e6754b93f36a83d507282823" +
     "b1fc99cc41d82be1a63d03ac72d375a2691bfaf6c13393c6532a61cb64c27ec35" +
@@ -28,6 +30,7 @@ const PUBLIC_EXPONENT = 65537;
 const MAX_MANIFEST_BYTES = 4096;
 const MAX_SIGNATURE_BYTES = 2048;
 const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
+const MAX_RELEASE_NOTES_BYTES = 64 * 1024;
 
 const K = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -343,6 +346,62 @@ async function checkForUpdate(http, currentVersion) {
     }
 }
 
+function releaseTag(version) {
+    if (!parseVersion(version)) throw new Error("invalid release version");
+    return "plugin-v" + version;
+}
+
+function releaseUrl(version) {
+    if (!parseVersion(version)) throw new Error("invalid release version");
+    return RELEASE_WEB_BASE + version;
+}
+
+function parseReleaseNotes(text, version) {
+    if (!parseVersion(version)) return { ok: false, error: "invalid release version" };
+    let data;
+    try {
+        data = JSON.parse(text);
+    } catch {
+        return { ok: false, error: "release notes are not valid JSON" };
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return { ok: false, error: "release notes are not an object" };
+    }
+    const tag = releaseTag(version);
+    if (data.tag_name !== tag) return { ok: false, error: "release notes tag does not match " + tag };
+    const description = typeof data.description === "string" ? data.description.trim() : "";
+    if (!description) return { ok: false, error: "release notes are empty" };
+    return {
+        ok: true,
+        notes: {
+            version,
+            tag,
+            name: typeof data.name === "string" && data.name.trim() ? data.name.trim() : "OpenCode Infinite plugin v" + version,
+            releasedAt: typeof data.released_at === "string" ? data.released_at : "",
+            description,
+            url: releaseUrl(version),
+        },
+    };
+}
+
+// Fetch the GitLab release description shown on plugin-v<version>'s release page. The text is
+// display-only markdown with no install authority; installation still requires the signed manifest.
+async function fetchReleaseNotes(http, version) {
+    if (!parseVersion(version)) return { ok: false, error: "invalid release version" };
+    try {
+        const bytes = await fetchBytes(http, RELEASES_URL + version, MAX_RELEASE_NOTES_BYTES);
+        let text;
+        try {
+            text = new TextDecoder("utf-8").decode(bytes);
+        } catch {
+            return { ok: false, error: "release notes are not UTF-8" };
+        }
+        return parseReleaseNotes(text, version);
+    } catch (error) {
+        return { ok: false, error: String(error && error.message ? error.message : error) };
+    }
+}
+
 // The fixed PowerShell command. Only the validated version and SHA-256 from the signed
 // manifest are inserted; the URL is rebuilt from the pinned project and version. The archive
 // must hash to the signed value before extraction. Each version is staged in its own folder
@@ -507,6 +566,8 @@ module.exports = {
     MANIFEST_URL,
     SIGNATURE_URL,
     ARCHIVE_BASE,
+    RELEASES_URL,
+    RELEASE_WEB_BASE,
     PUBLIC_MODULUS_HEX,
     PUBLIC_EXPONENT,
     sha256Hex,
@@ -516,6 +577,10 @@ module.exports = {
     verifySignedManifest,
     parseManifest,
     checkForUpdate,
+    releaseTag,
+    releaseUrl,
+    parseReleaseNotes,
+    fetchReleaseNotes,
     buildUpdateScript,
     startUpdate,
 };

@@ -17,6 +17,8 @@ const updateMod = require("./update");
 
 const POLL_MS = 4000;
 const EXTRAS_EVERY = 4; // polls between token/history refreshes (~16 s)
+const USAGE_DAYS = 30;
+const USAGE_REFRESH_MS = 60000; // local opencode.db scan is heavier than a sidecar poll
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
 const UPDATE_RETRY_MS = 5 * 60 * 1000;
 
@@ -95,6 +97,10 @@ module.exports = plugin.defineWindow((ctx) => {
         options: {},
         history: [],
         tokens: null,
+        usage: null,
+        usageError: "",
+        usageMetric: "tokens",
+        usageFetchedAt: 0,
         providers: null,
         providersNote: "",
         providersNoteOk: true,
@@ -124,6 +130,15 @@ module.exports = plugin.defineWindow((ctx) => {
             error: "",
             message: "",
         },
+        updateNotes: {
+            version: "",
+            status: "idle",
+            name: "",
+            releasedAt: "",
+            description: "",
+            url: "",
+            error: "",
+        },
         actionMessage: "",
         actionOk: true,
         lockHolder: "",
@@ -146,6 +161,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let agentsLoading = false;
     let providersLoading = false;
     let hostLookLoading = false;
+    let usageLoading = false;
     let sidecarGeneration = 0;
     let busyCount = 0;
     let pollFailures = 0;
@@ -393,6 +409,68 @@ module.exports = plugin.defineWindow((ctx) => {
             changed.Fire();
         }
     };
+
+    actions.loadUpdateNotes = async (version) => {
+        if (state.disposed) return;
+        const target = String(version || (state.update && state.update.version) || "").trim();
+        if (!updateMod.parseVersion(target)) return;
+        const notes = state.updateNotes;
+        if (notes.status === "loading" && notes.version === target) return;
+        notes.version = target;
+        notes.status = "loading";
+        notes.name = "";
+        notes.releasedAt = "";
+        notes.description = "";
+        notes.error = "";
+        notes.url = updateMod.releaseUrl(target);
+        changed.Fire();
+        try {
+            const res = await updateMod.fetchReleaseNotes(ctx.GetService("Http"), target);
+            if (state.disposed || state.updateNotes.version !== target) return;
+            if (res && res.ok && res.notes) {
+                notes.name = res.notes.name || "";
+                notes.releasedAt = res.notes.releasedAt || "";
+                notes.description = res.notes.description || "";
+                notes.url = res.notes.url || notes.url;
+                notes.error = "";
+                notes.status = "ready";
+            } else {
+                notes.status = "error";
+                notes.error = String((res && res.error) || "release notes could not be loaded");
+            }
+        } catch (error) {
+            if (state.disposed || state.updateNotes.version !== target) return;
+            notes.status = "error";
+            notes.error = hostLookError(error);
+        }
+        changed.Fire();
+    };
+
+    actions.openUpdateNotes = () => {
+        const upd = state.update || {};
+        if (!upd.available || !upd.version) return;
+        const notes = state.updateNotes;
+        const sameVersion = notes.version === upd.version;
+        if (!sameVersion || notes.status === "idle" || notes.status === "error") {
+            void actions.loadUpdateNotes(upd.version);
+        }
+        Dialog.Open("update");
+        changed.Fire();
+    };
+
+    actions.openReleasePage = () => {
+        const notes = state.updateNotes || {};
+        const target = notes.version || (state.update && state.update.version) || "";
+        if (!updateMod.parseVersion(target)) return;
+        const url = notes.url || updateMod.releaseUrl(target);
+        try {
+            if (typeof System.OpenExternal === "function") System.OpenExternal(url);
+        } catch (error) {
+            toast("Could not open the release page: " + hostLookError(error), "error");
+        }
+    };
+
+    actions.closeDialog = () => Dialog.Close();
 
     function refreshSettingsTab(tab) {
         if (tab === "personalization") void actions.loadHostLook();
@@ -786,6 +864,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (res && res.ok && (full || state.pollCount % EXTRAS_EVERY === 0)) {
             await Promise.all([
                 actions.loadTokens(),
+                actions.loadUsage(),
                 actions.loadHistory(),
             ]);
         }
@@ -804,9 +883,74 @@ module.exports = plugin.defineWindow((ctx) => {
         const res = await api.tokens().catch(() => null);
         if (state.disposed) return;
         if (res && res.ok) {
+            if (JSON.stringify(state.tokens) === JSON.stringify(res)) return;
             state.tokens = res;
             changed.Fire();
         }
+    };
+
+    // Requests/tokens per day and model come from the local opencode.db through the server
+    // plugin's `usage` RPC. The sidecar /tokens counters stay alongside as all-time context.
+    actions.loadUsage = async (force) => {
+        if (state.disposed || usageLoading) return;
+        const now = Date.now();
+        if (!force && state.usage && now - state.usageFetchedAt < USAGE_REFRESH_MS) return;
+        usageLoading = true;
+        try {
+            const res = await Server.RpcAsync("opencode.infinite", "usage", { days: USAGE_DAYS });
+            if (state.disposed) return;
+            const raw = res && res.ok && res.json && res.json.output ? res.json.output.json : null;
+            let payload = null;
+            if (typeof raw === "string" && raw.length) {
+                try {
+                    payload = JSON.parse(raw);
+                } catch {
+                    payload = null;
+                }
+            }
+            if (payload && payload.ok === true && payload.totals && Array.isArray(payload.daily)) {
+                const before = JSON.stringify([state.usage, state.usageError]);
+                state.usage = payload;
+                state.usageError = "";
+                state.usageFetchedAt = Date.now();
+                if (before !== JSON.stringify([state.usage, state.usageError])) changed.Fire();
+                return;
+            }
+            const why = payload && payload.error
+                ? String(payload.error)
+                : res && res.error
+                  ? String(res.error)
+                  : res && res.status
+                    ? `HTTP ${res.status}`
+                    : "no answer from the server plugin";
+            if (state.usageError !== why) {
+                state.usageError = why;
+                state.usageFetchedAt = Date.now();
+                changed.Fire();
+            }
+        } catch (error) {
+            if (state.disposed) return;
+            const why = hostLookError(error);
+            if (state.usageError !== why) {
+                state.usageError = why;
+                state.usageFetchedAt = Date.now();
+                changed.Fire();
+            }
+        } finally {
+            usageLoading = false;
+        }
+    };
+
+    actions.setUsageMetric = (metric) => {
+        if (metric !== "tokens" && metric !== "requests") return;
+        if (state.usageMetric === metric) return;
+        state.usageMetric = metric;
+        changed.Fire();
+    };
+
+    actions.refreshTokens = () => {
+        void actions.loadTokens();
+        void actions.loadUsage(true);
     };
 
     actions.loadHistory = async () => {
@@ -1652,6 +1796,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         pressScale: 0.97,
                         onPress: () => {
                             void actions.loadTokens();
+                            void actions.loadUsage(true);
                             Dialog.Open("tokens");
                         },
                     },
@@ -1690,6 +1835,45 @@ module.exports = plugin.defineWindow((ctx) => {
                         state,
                     ),
                     ui.col({ key: "inf-settings-dialog-body", w: "full", grow: 1, minH: 0 }, [body]),
+                    { radius: 18 },
+                );
+            }),
+    });
+
+    ctx.AddDialog({
+        id: "update",
+        title: "Plugin update",
+        size: "large",
+        render: (view) =>
+            view.Memo("infinite-update-dialog", version(), () => {
+                let body;
+                try {
+                    body = settings.renderUpdate(view, env);
+                } catch (err) {
+                    const detail = String(err && err.stack ? err.stack : err && err.message ? err.message : err);
+                    body = ui.col({ key: "inf-update-err", w: "full", gap: 8, pad: 16 }, [
+                        ui.text("Update notes render error:", { size: 13, weight: "medium", color: "status-danger" }),
+                        ui.text(detail, { size: 12, mono: true, color: "text-base", selectable: true, wrap: true }),
+                    ]);
+                }
+                const upd = state.update || {};
+                const target = (state.updateNotes && state.updateNotes.version) || upd.version || "";
+                return glass.wrapSurface(
+                    ui,
+                    "inf-update-dialog-wrap",
+                    env.look,
+                    state,
+                    glass.glassHeader(
+                        ui,
+                        "inf-update-header",
+                        target ? "Update to v" + target : "Plugin update",
+                        target
+                            ? "You are on v" + updateMod.VERSION + ". Review what changes in v" + target + " before installing."
+                            : "Review the release changes before installing.",
+                        env.look,
+                        state,
+                    ),
+                    ui.col({ key: "inf-update-dialog-body", w: "full", grow: 1, minH: 0 }, [body]),
                     { radius: 18 },
                 );
             }),
@@ -1768,27 +1952,27 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddDialog({
         id: "tokens",
         title: "Infinite token usage",
-        size: "normal",
+        size: "x-large",
         render: (view) =>
-            view.Memo("infinite-tokens-dialog", `${version()}:${state.tokens ? state.tokens.allTime?.total : "x"}:${state.tokens ? state.tokens.ip : ""}`, () =>
-                glass.wrapSurface(
+            // No view.Memo here: the tooltip children must be rebuilt whenever the host re-renders
+            // this surface for a tooltip dep, or hovered columns never deposit their card.
+            glass.wrapSurface(
+                ui,
+                "inf-tokens-dialog-wrap",
+                env.look,
+                state,
+                glass.glassHeader(
                     ui,
-                    "inf-tokens-dialog-wrap",
+                    "inf-tokens-header",
+                    "Usage",
+                    "API requests and tokens over the last 30 days from local session history.",
                     env.look,
                     state,
-                    glass.glassHeader(
-                        ui,
-                        "inf-tokens-header",
-                        "Token usage",
-                        "All-time tokens and tokens spent on the current exit IP.",
-                        env.look,
-                        state,
-                    ),
-                    ui.col({ key: "inf-tokens-dialog-body", w: "full", pad: 14 }, [
-                        statusView.renderTokens(view, env),
-                    ]),
-                    { radius: 18, fit: "content" },
                 ),
+                ui.col({ key: "inf-tokens-dialog-body", w: "full", grow: 1, minH: 0, scrollY: true, pad: 14 }, [
+                    statusView.renderTokens(view, env),
+                ]),
+                { radius: 18 },
             ),
     });
 
@@ -2075,6 +2259,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 themeInfo();
                 await Promise.all([
                     actions.loadTokens(),
+                    actions.loadUsage(true),
                     actions.loadHistory(),
                     actions.agentsLoad(true),
                     actions.providersLoad(),

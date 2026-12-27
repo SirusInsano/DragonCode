@@ -68,6 +68,44 @@ describe("plugin updater", () => {
         expect(bad.ok).toBe(false);
     });
 
+    test("release notes are validated and fetched for the matching tag", async () => {
+        expect(update.releaseTag("0.8.0")).toBe("plugin-v0.8.0");
+        expect(update.releaseUrl("0.8.0")).toBe("https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.8.0");
+        expect(() => update.releaseTag("bad")).toThrow();
+        expect(() => update.releaseUrl("0.8.0.1")).toThrow();
+
+        const body = JSON.stringify({
+            tag_name: "plugin-v0.8.0",
+            name: "OpenCode Infinite plugin v0.8.0",
+            released_at: "2026-12-27T18:00:00.000Z",
+            description: "## What's in 0.8.0\n- usage dashboard",
+        });
+        const parsed = update.parseReleaseNotes(body, "0.8.0");
+        expect(parsed.ok).toBe(true);
+        expect(parsed.notes.tag).toBe("plugin-v0.8.0");
+        expect(parsed.notes.description).toContain("usage dashboard");
+        expect(parsed.notes.url).toBe("https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.8.0");
+
+        expect(update.parseReleaseNotes('{"tag_name":"plugin-v0.8.1","description":"x"}', "0.8.0").ok).toBe(false);
+        expect(update.parseReleaseNotes('{"tag_name":"plugin-v0.8.0","description":"  "}', "0.8.0").ok).toBe(false);
+        expect(update.parseReleaseNotes("not json", "0.8.0").ok).toBe(false);
+        expect(update.parseReleaseNotes(body, "bad").ok).toBe(false);
+
+        const seen: string[] = [];
+        const http = {
+            async FetchAsync(request: { url: string }) {
+                seen.push(request.url);
+                return { ok: true, status: 200, text: body };
+            },
+        };
+        const fetched = await update.fetchReleaseNotes(http, "0.8.0");
+        expect(fetched.ok).toBe(true);
+        expect(fetched.notes.name).toBe("OpenCode Infinite plugin v0.8.0");
+        expect(fetched.notes.description).toContain("What's in 0.8.0");
+        expect(seen).toEqual([update.RELEASES_URL + "0.8.0"]);
+        expect((await update.fetchReleaseNotes({}, "bad")).ok).toBe(false);
+    });
+
     test("update script embeds only validated version and checksum", () => {
         const hash = "a".repeat(64);
         const script = update.buildUpdateScript("0.7.3", hash);

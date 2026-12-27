@@ -20,7 +20,7 @@ TUI half (src/tui.tsx)
   footer + sidebar status, status dialog, mode picker, commands and /infinite
 
 Desktop GUI half (gui/plugin.toml + gui/init.js, CommonJS Psychoscript)
-  bottom bar, status dialog/panel, token readout + dialog, composer pill, titlebar item,
+  bottom bar, status dialog/panel, token readout + usage dashboard dialog, composer pill, titlebar item,
   settings dialog (Basic, Advanced, Personalization, Providers, AGENTS.md), commands,
   Win+H voice dictation
 ```
@@ -41,7 +41,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://gitlab.com/j
 ```
 
 Or download `opencode-infinite-plugin-<version>.zip` from the
-[plugin v0.7.2 release](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.7.2),
+[plugin v0.8.0 release](https://gitlab.com/jekooo/opencode-infinite/-/releases/plugin-v0.8.0),
 extract it and run:
 
 ```powershell
@@ -69,11 +69,12 @@ folder is `%LOCALAPPDATA%\Programs\opencode-infinite-plugin`.
 ### Updates
 
 The settings sidebar shows the installed plugin version under the navigation groups. When a newer
-release is announced by the signed `plugin-update.json` manifest on `main`, an **Update** button
-appears to its right. The manifest is verified against the RSA-3072 public key compiled into
-`gui/update.js`; a missing or invalid signature hides the button. Clicking Update starts a fixed
-PowerShell job that downloads the archive from the pinned GitLab package URL, verifies its SHA-256
-against the signed manifest, stages the release in
+release is announced by the signed `plugin-update.json` manifest on `main`, an **Update available**
+control appears to its right. The manifest is verified against the RSA-3072 public key compiled into
+`gui/update.js`; a missing or invalid signature hides the control. Clicking it opens a **Plugin
+update** dialog with the release notes from the GitLab releases API; its Install button starts a
+fixed PowerShell job that downloads the archive from the pinned GitLab package URL, verifies its
+SHA-256 against the signed manifest, stages the release in
 `%LOCALAPPDATA%\Programs\opencode-infinite-plugin\versions\<version>`, and runs the bundled
 `install.ps1 -SkipBuild` to switch the `opencode.json` registration. Restart OpenCode when the job
 finishes to load the new version. The private signing key is maintained offline and is not part of
@@ -171,6 +172,8 @@ Every request needs `Authorization: Bearer <token>`. The sidecar creates `contro
 bytes as 64 lowercase hex characters) in its state directory on first start. The server plugin reads
 the file and hands the token to the Desktop GUI over the `opencode.infinite` RPC (`control`), because
 a Psychoscript GUI half has no filesystem access; the TUI and `install.ps1 -Smoke` read the file.
+The same RPC's `usage` method returns the last 30 days of requests and tokens (stacked by model)
+aggregated read-only from local `opencode.db` history for the Desktop Usage dialog.
 
 | Method | Path | Purpose |
 |---|---|---|

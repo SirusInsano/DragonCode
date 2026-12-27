@@ -286,12 +286,36 @@ function sidebar(ui, state, actions) {
             shrink: false,
         });
     } else if (updateAvailable) {
-        updateControl = button(ui, "inf-sb-update", "Update", {
-            variant: "primary",
-            minW: 58,
-            help: "Download and install v" + upd.version + " from the signed GitLab release",
-            onPress: () => actions.installUpdate(),
-        });
+        updateControl = ui.box(
+            {
+                key: "inf-sb-update",
+                role: "button",
+                label: "Update available",
+                help: "Review what's new in v" + upd.version + " before installing",
+                px: 9,
+                py: 4,
+                radius: 7,
+                fill: g.accentSoft,
+                hover: g.rowActiveHover,
+                border: g.rowActiveBorder,
+                borderWidth: 1,
+                cursor: "pointer",
+                pressScale: 0.97,
+                hoverTransition: 0.15,
+                shrink: false,
+                align: "center",
+                justify: "center",
+                onPress: () => actions.openUpdateNotes(),
+            },
+            [
+                ui.text("Update available", {
+                    size: 11,
+                    weight: "semibold",
+                    color: g.accent,
+                    noWrap: true,
+                }),
+            ],
+        );
     }
     const versionRow = ui.row(
         {
@@ -989,6 +1013,200 @@ function renderSettings(view, env) {
     );
 }
 
+function releaseDateLabel(raw) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(raw || ""));
+    return m ? `${m[1]}-${m[2]}-${m[3]}` : "";
+}
+
+function renderUpdate(view, env) {
+    const { ui, state, look, actions } = env;
+    _glassLook = look || lookMod.DEFAULT_LOOK;
+    _glassState = state || null;
+    const g = glass.palette(ui, _glassLook, _glassState);
+    const upd = state.update || {};
+    const notes = state.updateNotes || {};
+    const target = notes.version || upd.version || "";
+    const installing = upd.status === "installing";
+    const installed = upd.status === "installed";
+    const notesReady = notes.status === "ready" && !!notes.description;
+    const notesFailed = notes.status === "error";
+
+    let scrollBody;
+    if (notesReady) {
+        const meta = [];
+        if (notes.name) meta.push(notes.name);
+        const date = releaseDateLabel(notes.releasedAt);
+        if (date) meta.push("Released " + date);
+        const markdown =
+            typeof ui.markdown === "function"
+                ? ui.markdown({
+                      key: "inf-update-markdown",
+                      source: notes.description,
+                      w: "full",
+                      size: 13,
+                      lineHeight: 21,
+                  })
+                : ui.text(notes.description, {
+                      key: "inf-update-text",
+                      size: 12,
+                      color: g.textBase,
+                      selectable: true,
+                      wrap: true,
+                  });
+        scrollBody = ui.col(
+            {
+                key: "inf-update-scroll",
+                w: "full",
+                grow: 1,
+                minH: 0,
+                scrollY: true,
+                px: 24,
+                py: 18,
+                gap: 10,
+            },
+            [
+                meta.length
+                    ? ui.text(meta.join(" \u00b7 "), {
+                          key: "inf-update-meta",
+                          size: 11,
+                          color: g.textWeak,
+                          wrap: true,
+                      })
+                    : null,
+                markdown,
+            ].filter(Boolean),
+        );
+    } else if (notesFailed) {
+        const fallbackUrl = updateMod.parseVersion(target) ? updateMod.releaseUrl(target) : "";
+        scrollBody = ui.col(
+            {
+                key: "inf-update-scroll",
+                w: "full",
+                grow: 1,
+                minH: 0,
+                scrollY: true,
+                px: 24,
+                py: 20,
+                gap: 8,
+            },
+            [
+                ui.text("Could not load release notes", { size: 14, weight: "semibold", color: g.textStrong }),
+                ui.text(notes.error || "GitLab did not answer.", { size: 12, color: g.textWeak, wrap: true }),
+                ui.text("You can retry, open the release page, or still install v" + target + " from the signed manifest.", {
+                    size: 12,
+                    color: g.textWeak,
+                    wrap: true,
+                }),
+                ui.text(notes.url || fallbackUrl, {
+                    size: 11,
+                    mono: true,
+                    color: g.textWeak,
+                    selectable: true,
+                    wrap: true,
+                }),
+            ],
+        );
+    } else {
+        scrollBody = ui.col(
+            {
+                key: "inf-update-scroll",
+                w: "full",
+                grow: 1,
+                minH: 0,
+                scrollY: true,
+                px: 24,
+                py: 22,
+                gap: 8,
+            },
+            [ui.text("Loading release notes for v" + target + "...", { size: 13, color: g.textWeak })],
+        );
+    }
+
+    let statusLine;
+    let statusColor = g.textWeak;
+    if (installed) {
+        statusLine = "v" + (upd.version || target) + " installed. Restart OpenCode to use it.";
+        statusColor = g.textSuccess;
+    } else if (installing) {
+        statusLine = "Downloading and installing v" + (upd.version || target) + "...";
+    } else if (upd.error) {
+        statusLine = upd.error;
+        statusColor = g.textDanger;
+    } else {
+        statusLine = "The archive SHA-256 is verified against the signed manifest before installing.";
+    }
+
+    const buttons = [];
+    if (notesFailed && updateMod.parseVersion(target)) {
+        buttons.push(
+            button(ui, "inf-update-retry", "Retry", {
+                help: "Load the release notes again",
+                onPress: () => void actions.loadUpdateNotes(target),
+            }),
+        );
+    }
+    if (updateMod.parseVersion(target)) {
+        buttons.push(
+            button(ui, "inf-update-release-page", "GitLab release", {
+                help: "Open the release page in your browser",
+                onPress: () => actions.openReleasePage(),
+            }),
+        );
+    }
+    if (!installed) {
+        buttons.push(
+            button(ui, "inf-update-later", "Later", {
+                onPress: () => actions.closeDialog(),
+            }),
+        );
+    }
+    if (installed) {
+        buttons.push(
+            button(ui, "inf-update-done", "Close", {
+                variant: "primary",
+                onPress: () => actions.closeDialog(),
+            }),
+        );
+    } else if (installing) {
+        buttons.push(button(ui, "inf-update-install", "Updating...", { disabled: true }));
+    } else if (upd.available && upd.version && upd.sha256) {
+        buttons.push(
+            button(ui, "inf-update-install", "Install v" + upd.version, {
+                variant: "primary",
+                help: "Download and install v" + upd.version + " after verifying the signed manifest",
+                onPress: () => actions.installUpdate(),
+            }),
+        );
+    }
+
+    const footer = ui.col(
+        {
+            key: "inf-update-footer",
+            w: "full",
+            gap: 10,
+            px: 24,
+            py: 14,
+            fill: g.headerFill[0],
+        },
+        [
+            ui.text(statusLine, { key: "inf-update-status", size: 11, color: statusColor, wrap: true }),
+            ui.row({ key: "inf-update-actions", w: "full", gap: 8, wrap: true, align: "center", justify: "end" }, buttons),
+        ],
+    );
+
+    return ui.col(
+        {
+            key: "inf-update-root",
+            w: "full",
+            h: "full",
+            grow: 1,
+            minH: 0,
+            gap: 0,
+        },
+        [scrollBody, ui.box({ key: "inf-update-rule", w: "full", h: 1, fill: g.dividerSoft }), footer],
+    );
+}
+
 function renderAgents(view, env) {
     const { ui, state, look } = env;
     _glassLook = look || lookMod.DEFAULT_LOOK;
@@ -1015,4 +1233,4 @@ const SEARCH_ENTRIES = [
     { id: "inf-card-agents", title: "AGENTS.md", description: "Auto JB instructions and presets", keywords: "infinite agents auto jb instructions preset" },
 ];
 
-module.exports = { renderSettings, renderAgents, SEARCH_ENTRIES, setEditor, readEditor };
+module.exports = { renderSettings, renderUpdate, renderAgents, SEARCH_ENTRIES, setEditor, readEditor };
