@@ -441,4 +441,22 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     /// Schedules an off-thread server request whose [`crate::jobs::SettingsReply`] comes back
     /// through [`crate::jobs::apply_reply`].
     fn spawn_job(&mut self, _job: SettingsJob) {}
+
+    // Voice dictation (Settings › Preferences › Ditado). Hosts without dictation keep defaults.
+    /// The saved dictation engine id: `"hex"` (local Rex model) or `"google"`.
+    fn dictation_engine(&self) -> &'static str {
+        "hex"
+    }
+    /// Picks the dictation engine and persists it.
+    fn set_dictation_engine(&mut self, _engine: &str, _tx: &mut Tx) {}
+    /// Whether a Google API key is stored for dictation.
+    fn dictation_has_key(&self) -> bool {
+        false
+    }
+    /// The stored Google API key, used to seed the field when Settings opens.
+    fn dictation_key(&self) -> String {
+        String::new()
+    }
+    /// Saves the Google API key typed in Settings.
+    fn save_dictation_key(&mut self, _key: &str, _tx: &mut Tx) {}
 }

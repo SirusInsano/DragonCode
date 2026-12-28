@@ -183,6 +183,31 @@ impl SettingsHost for App {
         crate::projects::open_project_dialog_in_settings(self, tx);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dictation_engine(&self) -> &'static str {
+        crate::dictation::DictationHost::dictation(self).engine_id()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_dictation_engine(&mut self, engine: &str, tx: &mut Tx) {
+        crate::dictation::set_engine_by_id(self, engine, tx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dictation_has_key(&self) -> bool {
+        crate::dictation::DictationHost::dictation(self).has_google_key()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dictation_key(&self) -> String {
+        crate::dictation::DictationHost::dictation(self).saved_google_key().to_owned()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_dictation_key(&mut self, key: &str, tx: &mut Tx) {
+        crate::dictation::save_google_key_text(self, key, tx);
+    }
+
     fn server_directory(&self) -> Option<&str> {
         crate::start_location::server_directory(self)
     }

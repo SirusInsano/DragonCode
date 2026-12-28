@@ -187,6 +187,27 @@ impl InfiniteHost for App {
     fn toggle_appearance_interface_sounds(&mut self) {
         self.change_settings(|x| x.sounds.interface = !x.sounds.interface);
     }
+
+    fn dictation_engine(&self) -> &'static str {
+        crate::dictation::DictationHost::dictation(self).engine_id()
+    }
+
+    fn set_dictation_engine(&mut self, engine: &str, tx: &mut rune::Tx) {
+        crate::dictation::set_engine_by_id(self, engine, tx);
+    }
+
+    fn dictation_has_key(&self) -> bool {
+        crate::dictation::DictationHost::dictation(self).has_google_key()
+    }
+
+    fn save_dictation_key(&mut self, key: &str, tx: &mut rune::Tx) {
+        crate::dictation::save_google_key_text(self, key, tx);
+        self.infinite_mut().dictation_key_input = rune::TextEdit::new("");
+    }
+
+    fn open_dictation_key_page(&mut self, tx: &mut rune::Tx) {
+        crate::dictation::open_google_key_page(tx);
+    }
 }
 
 /// Forward session failure events for auto-rotate handling when `provider.free-limit` or rate-limits hit.

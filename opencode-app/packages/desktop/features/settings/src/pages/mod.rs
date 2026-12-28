@@ -5,6 +5,7 @@
 pub mod about;
 pub mod appearance;
 pub mod console_link;
+pub mod dictation;
 pub mod experimental;
 pub mod extensions;
 pub mod general;
@@ -88,6 +89,8 @@ pub struct State {
     pub project: project::State,
     /// Explicit save state machine for the server-backed Settings › Experimental › MCP Apps toggle.
     pub mcp_apps: experimental::McpAppsState,
+    /// Preferences' Ditado section: Google API key while typed.
+    pub dictation: dictation::State,
 }
 
 impl State {
@@ -112,6 +115,7 @@ impl State {
         self.project.startup.focused = false;
         self.project.rename.focused = false;
         self.secrets.blur();
+        self.dictation.blur();
     }
 }
 
@@ -147,6 +151,10 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
     // Leaving the page stops a recording (`page.synced`); the row just saved keeps its +.
     let _ = host.settings_pages_mut().shortcuts.capture.step(shortcuts::Event::Cancelled);
     host.settings_pages_mut().blur_fields();
+    if page == Page::General {
+        let saved = host.dictation_key();
+        host.settings_pages_mut().dictation.key = TextEdit::new(&saved);
+    }
     let key = host.settings_pages().server.key.clone();
     if page.per_server() && host.is_server_listed(&key) {
         host.switch_server(&key);

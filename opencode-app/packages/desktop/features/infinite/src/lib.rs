@@ -143,6 +143,16 @@ pub trait InfiniteHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
         true
     }
     fn toggle_appearance_interface_sounds(&mut self) {}
+    /// Dictation engine id: `"hex"` (local Rex model) or `"google"`.
+    fn dictation_engine(&self) -> &'static str {
+        "hex"
+    }
+    fn set_dictation_engine(&mut self, _engine: &str, _tx: &mut Tx) {}
+    fn dictation_has_key(&self) -> bool {
+        false
+    }
+    fn save_dictation_key(&mut self, _key: &str, _tx: &mut Tx) {}
+    fn open_dictation_key_page(&mut self, _tx: &mut Tx) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -224,6 +234,7 @@ pub struct InfiniteState {
     pub ui_font_input: TextEdit,
     pub code_font_input: TextEdit,
     pub terminal_font_input: TextEdit,
+    pub dictation_key_input: TextEdit,
     pub booted: bool,
     pub last_token_poll: f64,
     pub last_ip_poll: f64,
@@ -315,6 +326,7 @@ impl Default for InfiniteState {
             ui_font_input: TextEdit::new(""),
             code_font_input: TextEdit::new(""),
             terminal_font_input: TextEdit::new(""),
+            dictation_key_input: TextEdit::new(""),
             look,
             booted: false,
             last_token_poll: 0.0,

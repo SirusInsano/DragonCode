@@ -217,24 +217,25 @@ pub fn set_config_file(path: PathBuf) {
     let _ = CONFIG_FILE.set(path);
 }
 
-fn load_config() -> (Engine, String) {
-    let Some(path) = CONFIG_FILE.get() else { return (Engine::Hex, String::new()) };
-    let Ok(text) = std::fs::read_to_string(path) else { return (Engine::Hex, String::new()) };
+fn load_config() -> (Engine, String, bool) {
+    let Some(path) = CONFIG_FILE.get() else { return (Engine::Hex, String::new(), false) };
+    let Ok(text) = std::fs::read_to_string(path) else { return (Engine::Hex, String::new(), false) };
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     let engine = match v["engine"].as_str() {
         Some("google") => Engine::Google,
         _ => Engine::Hex,
     };
     let key = v["googleKey"].as_str().unwrap_or("").to_owned();
-    (engine, key)
+    let chosen = v["engineChosen"].as_bool().unwrap_or(false);
+    (engine, key, chosen)
 }
 
-fn save_config(engine: Engine, key: &str) {
+fn save_config(engine: Engine, key: &str, chosen: bool) {
     let Some(path) = CONFIG_FILE.get() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let body = serde_json::json!({ "engine": engine.id(), "googleKey": key });
+    let body = serde_json::json!({ "engine": engine.id(), "googleKey": key, "engineChosen": chosen });
     let _ = std::fs::write(path, body.to_string());
 }
 
@@ -272,18 +273,29 @@ pub struct Dictation {
     stall: bool,
     /// Which engine the mic uses (`dictation.json`).
     pub(crate) engine: Engine,
-    /// Whether the engine/key panel above the editor is open.
-    pub(crate) google_open: bool,
+    /// Whether the engine was ever picked (first mic press asks when it wasn't).
+    pub(crate) engine_chosen: bool,
+    /// Which card sits above the editor, if any.
+    pub(crate) panel: Panel,
     /// Saved Google API key (`dictation.json`).
     pub(crate) google_key: String,
     /// The key field in the panel, edited before saving.
     pub(crate) google_input: TextEdit,
 }
 
+/// The small card above the editor: first-run engine chooser or Google key form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Panel {
+    #[default]
+    Closed,
+    Choose,
+    Google,
+}
+
 impl Default for Dictation {
     fn default() -> Self {
         let stall = fake_stall();
-        let (engine, google_key) = load_config();
+        let (engine, google_key, engine_chosen) = load_config();
         Dictation {
             backend: OnceCell::new(),
             presence: None,
@@ -296,7 +308,8 @@ impl Default for Dictation {
             prepare: 0.0,
             stall,
             engine,
-            google_open: false,
+            engine_chosen,
+            panel: Panel::Closed,
             google_input: TextEdit::new(&google_key),
             google_key,
         }
@@ -307,7 +320,7 @@ impl Dictation {
     fn with(backend: Backend) -> Dictation {
         let presence = matches!(backend, Backend::Fake).then_some(Presence::Running);
         let stall = fake_stall();
-        let (engine, google_key) = load_config();
+        let (engine, google_key, engine_chosen) = load_config();
         Dictation {
             backend: OnceCell::from(backend),
             presence,
@@ -320,10 +333,26 @@ impl Dictation {
             prepare: 0.0,
             stall,
             engine,
-            google_open: false,
+            engine_chosen,
+            panel: Panel::Closed,
             google_input: TextEdit::new(&google_key),
             google_key,
         }
+    }
+
+    /// Saved engine id for the settings screen.
+    pub fn engine_id(&self) -> &'static str {
+        self.engine.id()
+    }
+
+    /// Whether a Google API key is stored for the settings screen.
+    pub fn has_google_key(&self) -> bool {
+        !self.google_key.trim().is_empty()
+    }
+
+    /// The stored Google API key, so Settings can seed its field.
+    pub fn saved_google_key(&self) -> &str {
+        &self.google_key
     }
 
     /// The storybook's Hex, whatever the app runs on.
@@ -376,12 +405,10 @@ impl Dictation {
             && self.backend.get().is_some_and(|b| b.watch(None) != self.presence)
     }
 
-    /// The mic shows while Hex is present, Google is the chosen engine, or a recording is active.
-    pub(crate) fn shows_mic(&self, backend: &Backend) -> bool {
-        self.active()
-            || self.engine == Engine::Google
-            || matches!(backend, Backend::Fake)
-            || self.presence.is_some_and(|p| p != Presence::Missing)
+    /// The mic always shows: the first press asks which engine to use, so it can't hide behind a
+    /// missing local model.
+    pub(crate) fn shows_mic(&self, _backend: &Backend) -> bool {
+        true
     }
 
     /// The fake starts slowly from now on, as a Hex loading its model would.
@@ -433,15 +460,20 @@ fn press(host: &mut dyn DictationHost, tx: &Tx, hold: Option<HoldKey>) -> bool {
     if host.dictation().active() {
         return run(host, Event::Stop { now });
     }
+    if !host.dictation().engine_chosen {
+        // First press ever: ask which engine to use before touching the microphone.
+        host.dictation_mut().panel = Panel::Choose;
+        return true;
+    }
     if host.dictation().engine == Engine::Google && host.dictation().google_key.trim().is_empty() {
         // Without a key the panel opens so the field is right there to paste it into.
         let d = host.dictation_mut();
-        d.google_open = true;
+        d.panel = Panel::Google;
         d.phase = Phase::Failed { problem: Problem::of("Cole sua API key do Google para ditar"), until: None };
         return true;
     }
     // Starting a take tucks the engine/key panel away so the transcript and result stay clear.
-    host.dictation_mut().google_open = false;
+    host.dictation_mut().panel = Panel::Closed;
     let target = if hold.is_some() { host.dictation_key_target(tx) } else { host.dictation_target() };
     let Some(target) = target.map(DictationTarget::into_owned) else { return false };
     run(host, Event::Start { now, hold, target: Box::new(target) })
@@ -467,39 +499,69 @@ pub fn cancel(host: &mut dyn DictationHost) {
     run(host, Event::Escape);
 }
 
-/// Opens or closes the small Google engine/key panel above the composer.
-pub fn toggle_google_panel(host: &mut dyn DictationHost, tx: &mut Tx) {
-    let open = !host.dictation_mut().google_open;
-    host.dictation_mut().google_open = open;
+/// Closes whichever card sits above the editor.
+pub fn close_panel(host: &mut dyn DictationHost, tx: &mut Tx) {
+    host.dictation_mut().panel = Panel::Closed;
     tx.follow_edge();
 }
 
-/// Closes the Google engine/key panel.
-pub fn close_google_panel(host: &mut dyn DictationHost, tx: &mut Tx) {
-    host.dictation_mut().google_open = false;
-    tx.follow_edge();
+/// Picks an engine from the first-run chooser: saves the choice, then either starts dictating
+/// (asking for the Google key first when it is missing) or immediately records, as the mic does.
+pub fn choose_engine(host: &mut dyn DictationHost, engine: Engine, tx: &mut Tx) {
+    let need_key = {
+        let d = host.dictation_mut();
+        d.engine = engine;
+        d.engine_chosen = true;
+        save_config(engine, &d.google_key, true);
+        engine == Engine::Google && d.google_key.trim().is_empty()
+    };
+    if need_key {
+        let d = host.dictation_mut();
+        d.panel = Panel::Google;
+        d.phase = Phase::Failed { problem: Problem::of("Cole sua API key do Google para ditar"), until: None };
+        tx.follow_edge();
+        return;
+    }
+    host.dictation_mut().panel = Panel::Closed;
+    toggle(host, tx);
 }
 
 /// Picks which engine turns the microphone into words and saves the choice.
 pub fn set_engine(host: &mut dyn DictationHost, engine: Engine, tx: &mut Tx) {
     let d = host.dictation_mut();
-    if d.engine == engine {
+    if d.engine == engine && d.engine_chosen {
         return;
     }
     d.engine = engine;
-    save_config(engine, &d.google_key);
+    d.engine_chosen = true;
+    save_config(engine, &d.google_key, true);
     tx.follow_edge();
+}
+
+/// Engine id from the settings screen (`"hex"` or `"google"`).
+pub fn set_engine_by_id(host: &mut dyn DictationHost, id: &str, tx: &mut Tx) {
+    let engine = if id == "google" { Engine::Google } else { Engine::Hex };
+    set_engine(host, engine, tx);
 }
 
 /// Saves the pasted Google API key to `dictation.json` (this PC only, never the look export).
 pub fn save_google_key(host: &mut dyn DictationHost, tx: &mut Tx) {
+    let key = host.dictation().google_input.text.clone();
+    save_google_key_text(host, &key, tx);
+}
+
+/// Saves a Google API key typed on the settings screen.
+pub fn save_google_key_text(host: &mut dyn DictationHost, key: &str, tx: &mut Tx) {
     let d = host.dictation_mut();
-    let key = d.google_input.text.trim().to_owned();
+    let key = key.trim().to_owned();
     d.google_input = TextEdit::new(&key);
     d.google_key = key;
-    save_config(d.engine, &d.google_key);
+    save_config(d.engine, &d.google_key, d.engine_chosen);
     if matches!(d.phase, Phase::Failed { .. }) && !d.google_key.is_empty() {
         step(d, Event::DismissError);
+    }
+    if d.panel == Panel::Google && !d.google_key.is_empty() {
+        d.panel = Panel::Closed;
     }
     tx.follow_edge();
 }
@@ -512,7 +574,11 @@ pub fn open_google_key_page(tx: &mut Tx) {
 /// Toggles dictation from a toolbar press (non-generic handler for the mic/stop button).
 pub fn toggle(host: &mut dyn DictationHost, tx: &mut Tx) {
     cancel_stale(host);
-    if !host.dictation().active() && !host.focus_dictation_prompt(tx) { return; }
+    if !host.dictation().active() && host.dictation().panel == Panel::Choose {
+        close_panel(host, tx);
+        return;
+    }
+    if !host.dictation().active() && host.dictation().engine_chosen && !host.focus_dictation_prompt(tx) { return; }
     tx.follow_edge();
     let now = tx.clock();
     press(host, tx, None);

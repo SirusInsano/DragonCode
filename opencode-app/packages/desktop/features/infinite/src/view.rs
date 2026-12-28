@@ -1760,6 +1760,8 @@ fn personalization_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
     let cur_theme = s.appearance_theme();
     let cur_zoom = (s.appearance_zoom() * 100.0).round() as i32;
     let cur_motion = s.appearance_motion();
+    let dict_engine = s.dictation_engine();
+    let dict_has_key = s.dictation_has_key();
 
     let mut scheme_row = row().w_full().gap(8.0).flex_wrap();
     for (id, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
@@ -2149,6 +2151,70 @@ fn personalization_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
                             .build(&kit(p)),
                     ),
                 ),
+        ))
+        .child(card_box(
+            p,
+            "inf-pers-dictation",
+            "Ditado (microfone)",
+            "Motor que transforma sua voz em texto. O Hex baixa o modelo local na primeira vez; o Google usa o Gemini Transcribe 1 e precisa de uma API key.",
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .wrap()
+                        .center_y()
+                        .child(chip::<H>(p, "inf-dict-engine-hex", "Local (Hex / Rex)", dict_engine != "google", false, "").on_press(|s: &mut H, tx: &mut Tx| {
+                            tx.instant();
+                            s.set_dictation_engine("hex", tx);
+                        }))
+                        .child(chip::<H>(p, "inf-dict-engine-google", "Google Transcribe 1", dict_engine == "google", false, "").on_press(|s: &mut H, tx: &mut Tx| {
+                            tx.instant();
+                            s.set_dictation_engine("google", tx);
+                        })),
+                )
+                .children((dict_engine == "google").then(|| {
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            TextInput::new(&st.dictation_key_input)
+                                .placeholder("Cole aqui a API key (AIza...)")
+                                .label("API key do Google")
+                                .width(None)
+                                .height(34.0)
+                                .on_edit(|s: &mut H| &mut s.infinite_mut().dictation_key_input)
+                                .build(&kit(p)),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .wrap()
+                                .center_y()
+                                .child(
+                                    button("Salvar", ButtonVariant::Submit)
+                                        .on_press(|s: &mut H, tx: &mut Tx| {
+                                            let key = s.infinite().dictation_key_input.text.trim().to_owned();
+                                            s.save_dictation_key(&key, tx);
+                                            tx.instant();
+                                        })
+                                        .build(&kit(p)),
+                                )
+                                .child(
+                                    button("Pegar key", ButtonVariant::Neutral)
+                                        .on_press(|s: &mut H, tx: &mut Tx| s.open_dictation_key_page(tx))
+                                        .build(&kit(p)),
+                                ),
+                        )
+                        .child(
+                            text(if dict_has_key { "Key salva" } else { "Sem key" })
+                                .font(SMALL)
+                                .color(if dict_has_key { p.muted } else { p.danger }),
+                        )
+                })),
         ))
         .child(card_box(
             p,
