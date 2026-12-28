@@ -37,7 +37,24 @@ cd ../.. && bun script/build-rune.ts --profile release-thin --out dist/rune --fa
 
 The fast local loop (`--fast`) forces a local build (`0.0.1`, no updater). For a release bundle, drop `--fast` and set `OPENCODE_CHANNEL` / `OPENCODE_VERSION` as described in [`docs/build.md`](docs/build.md).
 
+## Auto-update
+
+Release builds check GitHub Releases for updates:
+
+- Feed: `https://github.com/SirusInsano/DragonCode/releases/latest/download/latest.json`
+- Checks run automatically on launch and periodically in the background; a newer semver manifest is downloaded, verified by SHA-256, staged, and applied on restart (or on quit).
+- Debug-build overrides: `OPENCODE_RUNE_UPDATE_FEED` (feed URL, e.g. `https://github.com/<owner>/<repo>` or a loopback test server) and `OPENCODE_RUNE_UPDATE_INITIAL_DELAY_MS`.
+
+### Cutting a release
+
+```powershell
+cd opencode-app
+pwsh script/release-dragoncode.ps1 -Version 2.68.0
+```
+
+This builds the web UI, CLI and Rune desktop with `channel=stable` / `version=2.68.0`, packs `opencode-rune-win-x64.zip`, regenerates `latest-rune.yml` and `release/opencode/desktop-rune/latest.json`, and uploads the archive plus `latest.json` to a GitHub Release tagged `v2.68.0`. Use `-SkipBuild` to reuse `dist/rune` and `-DryRun` to only assemble local manifests.
+
 ## Notes
 
 - Environment variables, URL scheme, app IDs and package names keep the technical `opencode` identifiers so the build, updater and sidecar wiring stay compatible.
-- `release/`, `SHA256SUMS` and the legacy Electron launchers still reference the original fork's download links until a new release is cut for this repository.
+- The legacy Electron launchers and `SHA256SUMS` still reference the original fork's download links until a new release is cut for this repository.

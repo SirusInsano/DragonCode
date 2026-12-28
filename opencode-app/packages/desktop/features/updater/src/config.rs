@@ -8,9 +8,9 @@ use rune_update::config::{
     DEFAULT_CHECK_INTERVAL, DEFAULT_INITIAL_DELAY, DEFAULT_MANIFEST_TIMEOUT,
     UpdaterConfig as RuneUpdaterConfig,
 };
-// OpenCode Infinite: the fork's own feed (`release/opencode/desktop-rune/latest.json`).
-const DEFAULT_SERVICE_URL: &str = "https://gitlab.com/jekooo/opencode-infinite/-/raw/main/release";
-use rune_update::feed::{AnomalyFeed, AnomalyProtocol, Feed, allowed_update_url, is_loopback_http};
+// DragonCode: updates come from this repository's GitHub Releases (`latest.json` asset).
+const DEFAULT_SERVICE_URL: &str = "https://github.com/SirusInsano/DragonCode";
+use rune_update::feed::{AnomalyFeed, AnomalyProtocol, Feed, GitHubReleasesFeed, allowed_update_url, is_loopback_http};
 use rune_update::hooks::{ExternalOpen, ProfileLease, UpdateHooks};
 use rune_update::model::BuildChannel;
 use rune_update::trust::{MacTeamPolicy, SignatureMode, TrustPolicy, WindowsPublisherPolicy};
@@ -281,7 +281,7 @@ pub(crate) fn build_updater_config() -> RuneUpdaterConfig {
     cfg.initial_delay = initial_delay();
     cfg.check_interval = DEFAULT_CHECK_INTERVAL;
     cfg.auto_check = crate::auto_check_enabled();
-    cfg.auto_install_on_ready = env("OPENCODE_RUNE_AUTO_INSTALL_ON_READY").as_deref() == Some("1");
+    cfg.auto_install_on_ready = env("OPENCODE_RUNE_AUTO_INSTALL_ON_READY").as_deref() != Some("0");
     cfg.install_on_quit = crate::install_on_quit_enabled();
     cfg.updates_dir = crate::updates_dir();
     cfg.gui_exe_names = GUI_EXE_NAMES.iter().map(|s| (*s).to_owned()).collect();
@@ -336,6 +336,15 @@ pub(crate) fn build_updater_config() -> RuneUpdaterConfig {
 }
 
 pub(crate) fn build_feed(service: &str, feed_channel: &str) -> Arc<dyn Feed> {
+    if let Some(repo) = service.strip_prefix("https://github.com/") {
+        let repo = repo.trim_end_matches('/').trim_end_matches(".git");
+        let mut parts = repo.splitn(2, '/');
+        if let (Some(owner), Some(name)) = (parts.next(), parts.next()) {
+            if !owner.is_empty() && !name.is_empty() {
+                return Arc::new(GitHubReleasesFeed::latest_download(owner, name));
+            }
+        }
+    }
     let unified = is_unified_service(service);
     let artifact = if unified { "desktop" } else { "desktop-rune" };
     let protocol = if unified {

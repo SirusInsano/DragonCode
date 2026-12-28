@@ -14,9 +14,11 @@
  * empty artifact fails the run instead of producing a manifest that points at nothing.
  */
 
-const PROJECT = "88367491"
-const REGISTRY = `https://gitlab.com/api/v4/projects/${PROJECT}/packages/generic/opencode-infinite`
-const RELEASE_URL = (version: string) => `https://gitlab.com/jekooo/opencode-infinite/-/releases/v${version}`
+// DragonCode publishes Rune updates as GitHub Releases assets under this repository.
+const OWNER = process.env.DRAGONCODE_REPO_OWNER || "SirusInsano"
+const REPO = process.env.DRAGONCODE_REPO_NAME || "DragonCode"
+const REGISTRY = `https://github.com/${OWNER}/${REPO}/releases/download`
+const RELEASE_URL = (version: string) => `https://github.com/${OWNER}/${REPO}/releases/tag/v${version}`
 
 type ArchiveFormat = "zip" | "tar.gz" | "exe"
 type Kind = "app" | "cli"
@@ -72,7 +74,7 @@ for (const entry of selected) {
   const bytes = new Uint8Array(await file.arrayBuffer())
   if (bytes.byteLength === 0) throw new Error(`empty artifact: ${path}`)
   const sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
-  resolved.push({ entry, size: bytes.byteLength, sha256, url: `${REGISTRY}/${version}/${entry.artifact}` })
+  resolved.push({ entry, size: bytes.byteLength, sha256, url: `${REGISTRY}/v${version}/${entry.artifact}` })
 }
 
 const apps = resolved.filter((r) => r.entry.kind === "app")

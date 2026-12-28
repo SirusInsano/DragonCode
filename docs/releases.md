@@ -1,6 +1,8 @@
 ﻿# Releases and update feeds
 
-A release publishes every file to the GitLab generic package registry, next to two manifests that live in this repository. The two desktop versions update separately, so there are two of them.
+DragonCode's Rune desktop updates through GitHub Releases: the app reads `https://github.com/SirusInsano/DragonCode/releases/latest/download/latest.json`, whose `targets` point at `releases/download/v<version>/opencode-rune-win-x64.zip` assets in the same repository. Cut a release with `opencode-app/script/release-dragoncode.ps1 -Version X.Y.Z` (the `SirusInsano/DragonCode` repo must be public for anonymous update checks).
+
+The original fork published every file to the GitLab generic package registry, next to two manifests that live in this repository. The two desktop versions update separately, so there are two of them.
 
 ## `latest.yml` and `latest-linux.yml` — Electron
 
