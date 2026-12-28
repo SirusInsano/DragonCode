@@ -20,14 +20,18 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod google;
 mod install;
 mod installed;
 #[cfg(windows)]
 mod mic;
 mod session;
 mod stream;
+pub use google::*;
 pub use install::*;
 pub use installed::installed;
+#[cfg(windows)]
+pub use mic::Mic;
 pub use session::*;
 pub use stream::*;
 

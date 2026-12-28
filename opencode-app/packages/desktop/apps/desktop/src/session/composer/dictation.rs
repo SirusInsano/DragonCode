@@ -270,6 +270,10 @@ impl Feature<App> for DictationFeature {
     }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
+        // Engine choice + Google API key live beside the app's data, never in the look export.
+        if let Some(dir) = crate::dirs::data() {
+            opencode_feature_dictation::set_config_file(dir.join("dictation.json"));
+        }
         builder.register_slot(&DICTATION);
         builder.add_visibility("dictation.visibility", |s, shown, tx| {
             if !shown { window_left(s, true, tx); }

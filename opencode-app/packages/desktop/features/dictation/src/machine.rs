@@ -161,7 +161,7 @@ pub(crate) fn tick_due(d: &Dictation, now: f64, heard_empty: bool) -> bool {
 pub(crate) fn step(d: &mut Dictation, event: Event) -> (bool, Option<Effect>) {
     match (std::mem::replace(&mut d.phase, Phase::Idle), event) {
         (Phase::Idle | Phase::Failed { .. }, Event::Start { now, hold, target }) => {
-            if d.presence == Some(Presence::Missing) {
+            if d.presence == Some(Presence::Missing) && d.engine != crate::Engine::Google {
                 return (false, None);
             }
             let attempt = d.seq.next();

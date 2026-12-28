@@ -2027,6 +2027,8 @@ dependencies = [
  "opencode-kernel",
  "opencode-ui",
  "rune",
+ "rune-kit-core",
+ "serde_json",
 ]
 
 [[package]]

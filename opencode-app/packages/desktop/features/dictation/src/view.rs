@@ -5,12 +5,12 @@
 
 use opencode_ui::focus::FocusExt;
 use hex_client::Fix;
-use rune::{El, Icon, MotionIntent, Spring, Transition, Tx, el, icon, row, spacer, text};
+use rune::{El, Icon, MotionIntent, Spring, TextEdit, Transition, Tx, col, el, icon, row, spacer, text};
 use opencode_ui::palette::Pal;
-use opencode_ui::style::{UI_SMALL, activity_ring_sized, bubble_font};
+use opencode_ui::style::{UI, UI_SMALL, activity_ring_sized, bubble_font};
 
 use crate::machine::{Phase, Words};
-use crate::{DictationHost, apply_fix, dismiss_error, resolve_backend, toggle};
+use crate::{DictationHost, Engine, apply_fix, close_google_panel, dismiss_error, open_google_key_page, resolve_backend, save_google_key, set_engine, toggle, toggle_google_panel};
 
 pub(crate) use opencode_ui::style::DICTATION_HEARD as HEARD_KEY;
 
@@ -20,7 +20,7 @@ const MIC: Icon = Icon {
     body: r#"<path d="M8 1.5C6.89543 1.5 6 2.39543 6 3.5V8C6 9.10457 6.89543 10 8 10C9.10457 10 10 9.10457 10 8V3.5C10 2.39543 9.10457 1.5 8 1.5Z" stroke="currentColor"/><path d="M3.5 7.5V8C3.5 10.4853 5.51472 12.5 8 12.5C10.4853 12.5 12.5 10.4853 12.5 8V7.5" stroke="currentColor" stroke-linecap="square"/><path d="M8 12.5V14.5" stroke="currentColor" stroke-linecap="square"/>"#,
 };
 
-fn toolbar_button(host: &dyn DictationHost, p: &Pal) -> Option<(El, bool)> {
+fn mic_button(host: &dyn DictationHost, p: &Pal) -> Option<(El, bool)> {
     let d = host.dictation();
     let backend = resolve_backend(host);
     // The first toolbar starts the presence watcher so the mic stays hidden without Hex.
@@ -76,15 +76,45 @@ fn toolbar_button(host: &dyn DictationHost, p: &Pal) -> Option<(El, bool)> {
     Some((b, !finishing))
 }
 
-/// What sits before Send, as in the iOS app's composer: the mic, a quiet stop while it listens,
-/// and a spinner in the stop while the words come. Nothing while Hex isn't there.
-pub fn toolbar<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
-    let (mut b, clickable) = toolbar_button(host, p)?;
+fn mic_el<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
+    let (mut b, clickable) = mic_button(host, p)?;
     if clickable {
         b = b.hover(p.hover).press(p.pressed).on_press(|s: &mut H, tx: &mut Tx| toggle(s, tx));
     }
-    // Its slot rides the composer's edge on the panel's spring; the button's own swap lands at once.
-    Some(el().key("mic-slot").size(28.0, 28.0).transition(Transition::none()).child(b))
+    Some(b)
+}
+
+/// The small engine switch next to the mic: opens the Google engine/key panel.
+fn google_chip<H: DictationHost + 'static>(p: &Pal, active: bool, has_key: bool) -> El {
+    let fg = if active { p.text } else { p.muted };
+    row()
+        .key("dictation-google-chip")
+        .role("button")
+        .label("Google".to_owned())
+        .help("Ditar com Google Gemini Transcribe 1".to_owned())
+        .h(28.0)
+        .px(8.0)
+        .radius(6.0)
+        .center_y()
+        .gap(4.0)
+        .focus_inset(p)
+        .preserve_focus_on_press(true)
+        .fill(if active { p.bg_accent } else { p.layer2 })
+        .hover(if active { p.bg_accent } else { p.hover })
+        .press(p.pressed)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(if has_key { p.text } else { p.danger }))
+        .child(text("Google").font(UI_SMALL).color(fg))
+        .on_press(|s: &mut H, tx: &mut Tx| toggle_google_panel(s, tx))
+}
+
+/// What sits before Send, as in the iOS app's composer: the mic, a quiet stop while it listens,
+/// and a spinner in the stop while the words come. Beside it, the Google chip that opens the
+/// Google engine/key panel (works even when Hex isn't installed).
+pub fn toolbar<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
+    let d = host.dictation();
+    let slot = row().key("mic-slot").gap(4.0).center_y().transition(Transition::none());
+    let mic = mic_el(host, p);
+    Some(slot.children(mic).child(google_chip::<H>(p, d.engine == Engine::Google, !d.google_key.trim().is_empty())))
 }
 
 struct StatusView {
@@ -127,10 +157,154 @@ fn status_view(host: &dyn DictationHost, p: &Pal) -> Option<StatusView> {
     }
 }
 
+fn panel_button<H: DictationHost + 'static>(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    primary: bool,
+    press: impl Fn(&mut H, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(26.0)
+        .px(10.0)
+        .radius(6.0)
+        .center_y()
+        .focus_inset(p)
+        .preserve_focus_on_press(true)
+        .fill(if primary { p.bg_accent } else { p.layer2 })
+        .hover(if primary { p.bg_accent } else { p.hover })
+        .press(p.pressed)
+        .child(text(label.to_owned()).font(UI_SMALL).color(p.text))
+        .on_press(press)
+}
+
+fn engine_tab<H: DictationHost + 'static>(p: &Pal, key: &str, label: &str, engine: Engine, active: bool) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(24.0)
+        .px(8.0)
+        .radius(6.0)
+        .center_y()
+        .focus_inset(p)
+        .preserve_focus_on_press(true)
+        .fill(if active { p.bg_accent } else { p.layer2 })
+        .hover(if active { p.bg_accent } else { p.hover })
+        .press(p.pressed)
+        .child(text(label.to_owned()).font(UI_SMALL).color(if active { p.text } else { p.muted }))
+        .on_press(move |s: &mut H, tx: &mut Tx| set_engine(s, engine, tx))
+}
+
+/// The Google Gemini Transcribe 1 card above the editor: pick the engine, paste the API key,
+/// save it, or jump straight to the page that hands one out.
+fn google_panel<H: DictationHost + 'static>(host: &H, p: &Pal) -> El {
+    let d = host.dictation();
+    let has_key = !d.google_key.trim().is_empty();
+    let header = row()
+        .key("dictation-google-head")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text("Google Gemini Transcribe 1").font(UI_SMALL).color(p.text))
+        .child(spacer().min_w(0.0))
+        .child(
+            row()
+                .key("dictation-google-close")
+                .role("button")
+                .label("Fechar".to_owned())
+                .h(22.0)
+                .px(8.0)
+                .radius(6.0)
+                .center_y()
+                .hover(p.hover)
+                .press(p.pressed)
+                .child(text("Fechar").font(UI_SMALL).color(p.muted))
+                .on_press(|s: &mut H, tx: &mut Tx| close_google_panel(s, tx)),
+        );
+    let engines = row()
+        .key("dictation-google-engines")
+        .gap(6.0)
+        .center_y()
+        .child(text("Motor:").font(UI_SMALL).color(p.muted))
+        .child(engine_tab::<H>(p, "dictation-engine-hex", "Hex (local)", Engine::Hex, d.engine == Engine::Hex))
+        .child(engine_tab::<H>(p, "dictation-engine-google", "Google Transcribe 1", Engine::Google, d.engine == Engine::Google))
+        .child(spacer().min_w(0.0))
+        .child(
+            text(if has_key { "Key salva" } else { "Sem key" })
+                .font(UI_SMALL)
+                .color(if has_key { p.muted } else { p.danger }),
+        );
+    let k = opencode_ui::palette::kit(p);
+    let key_field = rune_kit::TextInput::new(&d.google_input)
+        .placeholder("Cole aqui a API key (AIza...)")
+        .label("API key do Google")
+        .spellcheck(false)
+        .width(None)
+        .height(26.0)
+        .plain()
+        .text_style(UI)
+        .selection_style(p.field_selection)
+        .on_edit(|s: &mut H| -> &mut TextEdit { &mut s.dictation_mut().google_input })
+        .on_submit(|s: &mut H, tx: &mut Tx| save_google_key(s, tx))
+        .build(&k)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    let key_row = row()
+        .key("dictation-google-key-row")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            row()
+                .key("dictation-google-key-wrap")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.layer2)
+                .box_shadow(Pal::ring_in(p.border))
+                .child(key_field),
+        )
+        .child(panel_button(p, "dictation-google-save", "Salvar", true, |s: &mut H, tx: &mut Tx| save_google_key(s, tx)))
+        .child(panel_button(p, "dictation-google-get", "Pegar key", false, |_s: &mut H, tx: &mut Tx| open_google_key_page(tx)));
+    let hint = text("A key fica salva so neste PC. Escolha o motor e clique no microfone para ditar.")
+        .font(UI_SMALL)
+        .color(p.faint);
+    col()
+        .key("dictation-google-panel")
+        .transition(Transition::none())
+        .instant_entrances()
+        .mx(12.0)
+        .mt(8.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(p.bg_base)
+        .box_shadow(Pal::ring_in(p.border))
+        .child(header)
+        .child(engines)
+        .child(key_row)
+        .child(hint)
+}
+
 /// Heard words rise out of the top of the composer. The editor and toolbar
 /// stay put below them, clear of the sent bubble's path.
-pub fn preview(host: &dyn DictationHost, p: &Pal) -> Option<El> {
-    let (rec, words) = match &host.dictation().phase {
+pub fn preview<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
+    let d = host.dictation();
+    if d.google_open && !d.active() && !matches!(d.phase, Phase::Ready { .. }) {
+        return Some(google_panel(host, p));
+    }
+    let (rec, words) = match &d.phase {
         Phase::Listening { rec, heard: Some(w), .. } | Phase::Finishing { rec, heard: Some(w), .. } => (rec, w),
         _ => return None,
     };
