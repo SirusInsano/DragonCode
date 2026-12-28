@@ -35,9 +35,14 @@ interface Entry {
 
 const ENTRIES: Entry[] = [
   { key: "win-x64", protocol: "windows-x64", artifact: "opencode-rune-win-x64.zip", format: "zip", kind: "app" },
-  { key: "macos-x64", protocol: "macos-x64", artifact: "opencode-rune-macos-x64.zip", format: "zip", kind: "app" },
+  // The v1 protocol keys are the updater's preferred target names, not the human-readable
+  // keys above: macOS x64 asks for `darwin-x86_64` (TargetPlatform::target_key) and an unpacked
+  // in-place Linux install asks for `linux-x64-zst` first (`InstallKind::UnpackedInPlace` suffix
+  // `zst`; its legacy/appimage fallbacks also work). Windows asks for `windows-x64-zst` then
+  // `windows-x64`; the zip is the `windows-x64` payload.
+  { key: "macos-x64", protocol: "darwin-x86_64", artifact: "opencode-rune-macos-x64.zip", format: "zip", kind: "app" },
   // .tar.zst tells the Linux updater this is an unpacked in-place payload (PayloadFormat::TarZst).
-  { key: "linux-x64", protocol: "linux-x64", artifact: "opencode-rune-linux-x64.tar.zst", format: "tar.zst", kind: "app" },
+  { key: "linux-x64", protocol: "linux-x64-zst", artifact: "opencode-rune-linux-x64.tar.zst", format: "tar.zst", kind: "app" },
 ]
 
 function arg(name: string): string | undefined {

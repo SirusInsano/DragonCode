@@ -3,17 +3,27 @@
   "app": "opencode",
   "artifact": "desktop-rune",
   "channel": "latest",
-  "sequence": 27000,
+  "sequence": 27100,
   "release": {
-    "version": "2.70.0",
-    "notes_url": "https://github.com/SirusInsano/DragonCode/releases/tag/v2.70.0",
+    "version": "2.71.0",
+    "notes_url": "https://github.com/SirusInsano/DragonCode/releases/tag/v2.71.0",
     "rollout_percent": 100,
     "required": false,
     "targets": {
       "windows-x64": {
-        "url": "https://github.com/SirusInsano/DragonCode/releases/download/v2.70.0/opencode-rune-win-x64.zip",
-        "size": 203427075,
-        "sha256": "dd487dce270903d655a44aec9ed3fc5486e5f18931735ec023e6ee5c635eab93"
+        "url": "https://github.com/SirusInsano/DragonCode/releases/download/v2.71.0/opencode-rune-win-x64.zip",
+        "size": 238948288,
+        "sha256": "9766419d0a6e4aa0948f002ce0194d270ea597cfa28fd81d396e9ca20805e646"
+      },
+      "darwin-x86_64": {
+        "url": "https://github.com/SirusInsano/DragonCode/releases/download/v2.71.0/opencode-rune-macos-x64.zip",
+        "size": 179318916,
+        "sha256": "e38ce8f54ab42a01ceb3e5fab74d885292bfd3ce5cb50d4450a6bb6ab62c6171"
+      },
+      "linux-x64-zst": {
+        "url": "https://github.com/SirusInsano/DragonCode/releases/download/v2.71.0/opencode-rune-linux-x64.tar.zst",
+        "size": 154570234,
+        "sha256": "4aba56fd98d1a35155740cba5d8bb2816d8de2b4a384afbec272cb9ffd28078e"
       }
     }
   }
