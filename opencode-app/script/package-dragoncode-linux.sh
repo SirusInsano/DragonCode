@@ -52,7 +52,7 @@ for size in 16 22 24 32 48 64 128 256; do
 done
 install -Dm0644 "$icons/art-512.png" "$stage/share/icons/hicolor/512x512/apps/dragoncode.png"
 install -Dm0644 "$root/LICENSE" "$stage/share/doc/dragoncode/LICENSE"
-install -Dm0644 "$root/THIRD_PARTY_NOTICES.md" "$stage/share/doc/dragoncode/THIRD_PARTY_NOTICES.md"
+install -Dm0644 "$root/packages/desktop/THIRD_PARTY_NOTICES.md" "$stage/share/doc/dragoncode/THIRD_PARTY_NOTICES.md"
 
 find "$stage" -type d -exec chmod 0755 {} +
 archive="$out/opencode-rune-linux-x64.tar.zst"
