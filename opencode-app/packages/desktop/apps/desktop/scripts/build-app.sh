@@ -262,7 +262,7 @@ if [ "$pgo_mode" = use ]; then
   fi
   stamp_rune_display=${stamp_rune_full:-?}
 
-  lock_file="$ROOT/Cargo.lock"
+  lock_file="$ROOT/../../Cargo.lock"
   lock_runes=""
   lock_rune_count=0
   if [ -f "$lock_file" ]; then
@@ -472,7 +472,7 @@ if [ "${OPENCODE_RUNE_SKIP_CARGO_BUILD:-0}" != "1" ]; then
       fi
     fi
 
-    cargo_args=(build --profile "$PROFILE" --locked -p opencode-desktop --manifest-path "$ROOT/Cargo.toml")
+    cargo_args=(build --profile "$PROFILE" --locked -p opencode-desktop --manifest-path "$ROOT/../../Cargo.toml")
     if [ "$use_named_target" = 1 ]; then
       cargo_args+=(--target "$target_triple")
     fi

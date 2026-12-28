@@ -1,0 +1,174 @@
+name: dragoncode-crossbuild
+
+# Builds DragonCode for Linux x64 and macOS Intel (x86_64) on GitHub-hosted runners.
+# Windows is built/released locally with script/release-dragoncode.ps1.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "DragonCode version (semver)"
+        required: true
+        default: "2.71.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  OPENCODE_CHANNEL: latest
+  OPENCODE_RUNE_BUILD_CHANNEL: stable
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CI: "true"
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        run: |
+          V="${{ inputs.version || github.ref_name }}"
+          V="${V#v}"
+          echo "OPENCODE_VERSION=$V" >> "$GITHUB_ENV"
+          echo "OPENCODE_RUNE_VERSION=$V" >> "$GITHUB_ENV"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install Rust 1.99.1
+        working-directory: opencode-app/packages/desktop
+        run: rustup toolchain install
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config nasm binutils zstd jq \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libdbus-1-dev libudev-dev libssl-dev
+          bash opencode-app/packages/desktop/scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
+
+      - name: Stage WARP helper (wireproxy)
+        run: |
+          mkdir -p opencode-app/resources/bin
+          tmp=$(mktemp -d)
+          curl -fsSL "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz" | tar -xz -C "$tmp" wireproxy
+          install -m 0755 "$tmp/wireproxy" opencode-app/resources/bin/wireproxy-linux-x64
+
+      - name: Install JS dependencies
+        working-directory: opencode-app
+        run: bun install --frozen-lockfile
+
+      - name: Build CLI (linux-x64 baseline)
+        working-directory: opencode-app/packages/cli
+        run: bun run build --single --baseline
+
+      - name: Build desktop + stage bundle
+        working-directory: opencode-app
+        run: bun run script/build-rune.ts --profile release-thin --out dist/rune --release
+
+      - name: Pack in-place updater payload (tar.zst)
+        working-directory: opencode-app
+        run: bash script/package-dragoncode-linux.sh dist/rune ../dist-linux
+
+      - name: Add Linux installer script
+        run: cp opencode-app/packaging/linux/install.sh dist-linux/
+
+      - name: Smoke test unpacked install
+        run: |
+          d=$(mktemp -d)
+          tar --zstd -xf dist-linux/opencode-rune-linux-x64.tar.zst -C "$d"
+          test -x "$d/bin/opencode"
+          "$d/bin/opencode" --version
+          "$d/share/opencode/opencode-cli" --version || true
+          test -f "$d/bin/resources/bin/wireproxy-linux-x64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dragoncode-linux-x64
+          path: |
+            dist-linux/opencode-rune-linux-x64.tar.zst
+            dist-linux/install.sh
+          if-no-files-found: error
+
+  macos-x64:
+    # macos-13 (Intel) was retired; macos-15-intel is GitHub's current x86_64 runner.
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      OPENCODE_RUNE_APP_NAME: DragonCode
+      OPENCODE_RUNE_EXECUTABLE: opencode-desktop
+      OPENCODE_RUNE_BUNDLE_ID: com.sirusinsano.dragoncode
+      OPENCODE_RUNE_PROFILE: release-thin
+      OPENCODE_RUNE_TARGET: x86_64-apple-darwin
+      OPENCODE_RUNE_PGO_USE: "0"
+      OPENCODE_NO_PGO: "1"
+      OPENCODE_RUNE_SQUIRREL_BRIDGE: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        run: |
+          V="${{ inputs.version || github.ref_name }}"
+          V="${V#v}"
+          echo "OPENCODE_VERSION=$V" >> "$GITHUB_ENV"
+          echo "OPENCODE_RUNE_VERSION=$V" >> "$GITHUB_ENV"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install Rust 1.99.1 with macOS x64 target
+        working-directory: opencode-app/packages/desktop
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-apple-darwin
+
+      - name: Install assembler for ghostty-vt
+        run: command -v nasm >/dev/null 2>&1 || brew install nasm
+
+      - name: Install JS dependencies
+        working-directory: opencode-app
+        run: bun install --frozen-lockfile
+
+      - name: Build DragonCode.app (ad-hoc signed, bundles CLI)
+        working-directory: opencode-app/packages/desktop
+        run: |
+          mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/out"
+          apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
+          cp ../../packaging/macos/"Install DragonCode.command" "$RUNNER_TEMP/app/"
+          chmod +x "$RUNNER_TEMP/app/Install DragonCode.command"
+          ls -la "$RUNNER_TEMP/app"
+          "$RUNNER_TEMP/app/DragonCode.app/Contents/MacOS/opencode-desktop" --version
+
+      - name: Pack macOS zip (app + folder-choosing installer)
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          zip -r -y -q "$RUNNER_TEMP/out/opencode-rune-macos-x64.zip" DragonCode.app "Install DragonCode.command"
+          ls -lh "$RUNNER_TEMP/out"
+
+      - name: Smoke test zip contents
+        run: |
+          unzip -l "$RUNNER_TEMP/out/opencode-rune-macos-x64.zip" | head -15
+          unzip -l "$RUNNER_TEMP/out/opencode-rune-macos-x64.zip" | grep -q "Install DragonCode.command"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dragoncode-macos-x64
+          path: ${{ runner.temp }}/out/opencode-rune-macos-x64.zip
+          if-no-files-found: error

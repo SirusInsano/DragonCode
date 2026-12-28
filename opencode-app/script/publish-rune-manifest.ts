@@ -20,7 +20,7 @@ const REPO = process.env.DRAGONCODE_REPO_NAME || "DragonCode"
 const REGISTRY = `https://github.com/${OWNER}/${REPO}/releases/download`
 const RELEASE_URL = (version: string) => `https://github.com/${OWNER}/${REPO}/releases/tag/v${version}`
 
-type ArchiveFormat = "zip" | "tar.gz" | "exe"
+type ArchiveFormat = "zip" | "tar.gz" | "tar.zst" | "exe"
 type Kind = "app" | "cli"
 
 interface Entry {
@@ -35,7 +35,9 @@ interface Entry {
 
 const ENTRIES: Entry[] = [
   { key: "win-x64", protocol: "windows-x64", artifact: "opencode-rune-win-x64.zip", format: "zip", kind: "app" },
-  { key: "linux-x64", protocol: "linux-x64", artifact: "opencode-rune-linux-x64.tar.gz", format: "tar.gz", kind: "app" },
+  { key: "macos-x64", protocol: "macos-x64", artifact: "opencode-rune-macos-x64.zip", format: "zip", kind: "app" },
+  // .tar.zst tells the Linux updater this is an unpacked in-place payload (PayloadFormat::TarZst).
+  { key: "linux-x64", protocol: "linux-x64", artifact: "opencode-rune-linux-x64.tar.zst", format: "tar.zst", kind: "app" },
 ]
 
 function arg(name: string): string | undefined {

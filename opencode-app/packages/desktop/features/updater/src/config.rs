@@ -236,10 +236,13 @@ fn manifest_timeout() -> Duration {
     DEFAULT_MANIFEST_TIMEOUT
 }
 
+/// DragonCode fork: the macOS `.app` bundle identifier (`build-app.sh` stamps the same one).
+pub(crate) const DRAGONCODE_MAC_BUNDLE_ID: &str = "com.sirusinsano.dragoncode";
+
 fn bundle_id_for_os() -> String {
     #[cfg(target_os = "macos")]
     {
-        TEAM_BUNDLE_ID.to_owned()
+        DRAGONCODE_MAC_BUNDLE_ID.to_owned()
     }
     #[cfg(target_os = "linux")]
     {
@@ -303,21 +306,10 @@ pub(crate) fn build_updater_config() -> RuneUpdaterConfig {
         cfg.extra_warm_binaries = vec![format!("share/{}/opencode-cli", linux_package_name())];
     }
 
-    let mac_team = {
-        #[cfg(target_os = "macos")]
-        {
-            if loopback_debug && debug_skip_gatekeeper() {
-                MacTeamPolicy::Disabled
-            } else {
-                MacTeamPolicy::TeamId(MAC_SIGNING_TEAM.to_owned())
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = loopback_debug;
-            MacTeamPolicy::TeamId(MAC_SIGNING_TEAM.to_owned())
-        }
-    };
+    // DragonCode fork builds are ad-hoc signed (no Apple Developer ID / notarization), so the
+    // updater trusts the HTTPS feed's SHA-256 and the bundle ID instead of an Apple team.
+    let _ = (loopback_debug, MAC_SIGNING_TEAM, debug_skip_gatekeeper);
+    let mac_team = MacTeamPolicy::Disabled;
 
     // Fork builds are unsigned and verified by the HTTPS feed's SHA-256 (`docs/releases.md`).
     let _ = crate::windows::ACCEPTED_PUBLISHERS;
