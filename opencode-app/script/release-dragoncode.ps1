@@ -95,8 +95,13 @@ if ($DryRun) {
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "gh CLI not found; install GitHub CLI or rerun with -DryRun" }
 
 $ghRepo = "$owner/$repo"
-$existing = & gh release view $tag --repo $ghRepo 2>$null
-if ($LASTEXITCODE -eq 0) {
+# Windows PowerShell 5.1 turns native stderr into a terminating error under ErrorActionPreference=Stop.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& gh release view $tag --repo $ghRepo *> $null
+$releaseExists = $LASTEXITCODE -eq 0
+$ErrorActionPreference = $prevEap
+if ($releaseExists) {
   Write-Host "[release] uploading assets to existing release $tag"
   & gh release upload $tag $zip $manifest $yml --repo $ghRepo --clobber
 } else {
