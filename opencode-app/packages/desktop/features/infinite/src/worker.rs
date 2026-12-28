@@ -36,6 +36,11 @@ pub struct LookSettings {
     pub bg_fit: String,
     /// The video background holds still on its current frame.
     pub bg_paused: bool,
+    /// Animated ASCII wallpaper theme id ("" = off).
+    pub ascii_theme: String,
+    pub ascii_style: String,
+    pub ascii_density: String,
+    pub ascii_speed: u8,
     /// Color of links, sliders and highlights ("#rrggbb"), or "" for the theme's.
     pub accent_color: String,
     pub text_color: String,
@@ -71,6 +76,10 @@ impl Default for LookSettings {
             bg_blur: 0,
             bg_fit: "fill".into(),
             bg_paused: false,
+            ascii_theme: String::new(),
+            ascii_style: "ascii".into(),
+            ascii_density: "normal".into(),
+            ascii_speed: 50,
             accent_color: String::new(),
             text_color: String::new(),
             composer_color: String::new(),
@@ -129,6 +138,20 @@ pub fn load_look() -> LookSettings {
     if let Some(b) = v["bgPaused"].as_bool() {
         s.bg_paused = b;
     }
+    if let Some(t) = v["asciiTheme"].as_str() {
+        if crate::ascii::valid_theme(t) {
+            s.ascii_theme = if t == "off" { String::new() } else { t.to_string() };
+        }
+    }
+    if let Some(st) = v["asciiStyle"].as_str() {
+        s.ascii_style = crate::ascii::Style::parse(st).id().into();
+    }
+    if let Some(d) = v["asciiDensity"].as_str() {
+        s.ascii_density = crate::ascii::Density::parse(d).id().into();
+    }
+    if let Some(n) = v["asciiSpeed"].as_u64() {
+        s.ascii_speed = n.clamp(10, 100) as u8;
+    }
     if let Some(c) = v["accentColor"].as_str() {
         s.accent_color = c.to_string();
     }
@@ -182,6 +205,10 @@ pub fn save_look_checked(s: &LookSettings) -> Result<(), String> {
         "bgBlur": s.bg_blur,
         "bgFit": s.bg_fit,
         "bgPaused": s.bg_paused,
+        "asciiTheme": s.ascii_theme,
+        "asciiStyle": s.ascii_style,
+        "asciiDensity": s.ascii_density,
+        "asciiSpeed": s.ascii_speed,
         "accentColor": s.accent_color,
         "textColor": s.text_color,
         "composerColor": s.composer_color,

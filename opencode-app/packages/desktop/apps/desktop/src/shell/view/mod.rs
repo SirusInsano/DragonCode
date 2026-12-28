@@ -334,7 +334,19 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             #[cfg(target_arch = "wasm32")]
             let closed_popup = false;
             let flipped = s.observe_app_link_window_rect(rect, tx);
-            if !crate::narrow::settle(s, tx) && !flipped && !closed_popup { tx.live_only(); }
+            #[cfg(not(target_arch = "wasm32"))]
+            let ascii_resized = {
+                let resized = opencode_feature_infinite::InfiniteHost::infinite_mut(s)
+                    .ascii
+                    .set_view_size(rect[2], rect[3]);
+                if resized && !opencode_feature_infinite::InfiniteHost::infinite(s).look.ascii_theme.is_empty() {
+                    tx.request_poll();
+                }
+                resized
+            };
+            #[cfg(target_arch = "wasm32")]
+            let ascii_resized = false;
+            if !crate::narrow::settle(s, tx) && !flipped && !closed_popup && !ascii_resized { tx.live_only(); }
         });
     // Only attach root magnify when pinch-to-zoom is enabled so Ctrl + scroll (e.g. a Ctrl+Opt
     // push-to-talk hotkey) is not routed into pinch_wheel and swallowed before scrolling.

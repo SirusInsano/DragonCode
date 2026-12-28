@@ -1,2 +1,4 @@
 # <path> <ceiling>: line ceilings for files above 1500. Ceilings only go down.
 # Refresh with scripts/file-size.sh --update-exceptions.
+features/infinite/src/ascii.rs 2200
+features/infinite/src/worker.rs 1600

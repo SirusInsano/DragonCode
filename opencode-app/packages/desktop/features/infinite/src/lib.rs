@@ -4,6 +4,8 @@
 //! IP rotation, provider setup, and persistent token counter logic as Electron.
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod ascii;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod view;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
@@ -198,6 +200,10 @@ pub struct InfiniteState {
     /// A looping, muted movie behind the window, when the background is an mp4/mov file.
     pub bg_video: Option<rune::Player>,
     pub bg_cache: Option<Arc<rune::ImageCache>>,
+    /// CPU-rendered animated ASCII wallpaper.
+    pub ascii: ascii::Ascii,
+    pub ascii_search: TextEdit,
+    pub ascii_filter: String,
     pub attempts_input: TextEdit,
     pub country_input: TextEdit,
     pub proxy_url_input: TextEdit,
@@ -286,6 +292,9 @@ impl Default for InfiniteState {
             bg_image: None,
             bg_video: None,
             bg_cache: None,
+            ascii: ascii::Ascii::new(),
+            ascii_search: TextEdit::new(""),
+            ascii_filter: "all".into(),
             attempts_input: TextEdit::new("15"),
             country_input: TextEdit::new(""),
             proxy_url_input: TextEdit::new(""),
@@ -357,6 +366,7 @@ fn apply_look(st: &mut InfiniteState, look: LookSettings, waker: Option<rune::Wa
 
 #[cfg(not(target_arch = "wasm32"))]
 fn reload_bg_image(st: &mut InfiniteState, waker: Option<rune::Waker>) {
+    st.ascii.clear_bg_cache();
     let path = st.look.bg_path.trim().to_string();
     st.bg_video = None;
     if is_video_path(&path) && std::path::Path::new(&path).is_file() {
@@ -412,7 +422,7 @@ pub fn shutdown() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
+pub fn poll(host: &mut dyn InfiniteHost, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut do_restart = false;
     let waker = host.waker();
@@ -815,6 +825,19 @@ pub fn poll(host: &mut dyn InfiniteHost, now: f64, _tx: &mut Tx) -> bool {
             // A poll, not an action: it must not clear `busy` for whatever the person started.
             worker::spawn_check_ip(tx, waker, false);
         }
+    }
+
+    if !host.is_headless() && host.infinite().booted && !host.infinite().look.ascii_theme.is_empty() {
+        let st = host.infinite_mut();
+        let InfiniteState { ascii, look, bg_image, .. } = st;
+        let cfg = ascii::TickCfg {
+            theme: &look.ascii_theme,
+            style: &look.ascii_style,
+            density: &look.ascii_density,
+            speed: look.ascii_speed,
+            paused: look.bg_paused,
+        };
+        ascii.tick(&cfg, now, bg_image.as_ref(), tx);
     }
 
     changed
@@ -1482,6 +1505,7 @@ pub fn clear_background(host: &mut dyn InfiniteHost) {
     st.look.bg_path.clear();
     st.bg_image = None;
     st.bg_video = None;
+    st.ascii.clear_bg_cache();
     worker::save_look(&st.look);
 }
 
@@ -1560,6 +1584,10 @@ pub fn export_look(host: &mut dyn InfiniteHost, path: &std::path::Path) {
         "bgBlur": s.bg_blur,
         "bgFit": s.bg_fit,
         "bgPaused": s.bg_paused,
+        "asciiTheme": s.ascii_theme,
+        "asciiStyle": s.ascii_style,
+        "asciiDensity": s.ascii_density,
+        "asciiSpeed": s.ascii_speed,
         "accentColor": s.accent_color,
         "textColor": s.text_color,
         "composerColor": s.composer_color,
@@ -1687,6 +1715,104 @@ pub fn set_look_colors(host: &mut dyn InfiniteHost, text_c: Option<&str>, comp_c
         st.recovery_color_input = TextEdit::new(&norm);
     }
     worker::save_look(&st.look);
+}
+
+/// One click makes the message box see-through (20%), another click restores it (100%).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_chat_transparent(host: &mut dyn InfiniteHost, transparent: bool) {
+    let st = host.infinite_mut();
+    let v = if transparent { 20 } else { 100 };
+    if st.look.composer_opacity == v {
+        return;
+    }
+    st.look.composer_opacity = v;
+    worker::save_look(&st.look);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_ascii_theme(host: &mut dyn InfiniteHost, id: &str, tx: &mut Tx) {
+    let id = if id == "off" { "" } else { id };
+    if !ascii::valid_theme(id) {
+        return;
+    }
+    let st = host.infinite_mut();
+    if st.look.ascii_theme == id {
+        return;
+    }
+    st.look.ascii_theme = id.to_string();
+    worker::save_look(&st.look);
+    tx.instant();
+    tx.request_poll();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_ascii_style(host: &mut dyn InfiniteHost, style: &str, tx: &mut Tx) {
+    let id = ascii::Style::parse(style).id();
+    let st = host.infinite_mut();
+    if st.look.ascii_style == id {
+        return;
+    }
+    st.look.ascii_style = id.into();
+    worker::save_look(&st.look);
+    tx.instant();
+    tx.request_poll();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_ascii_density(host: &mut dyn InfiniteHost, density: &str, tx: &mut Tx) {
+    let id = ascii::Density::parse(density).id();
+    let st = host.infinite_mut();
+    if st.look.ascii_density == id {
+        return;
+    }
+    st.look.ascii_density = id.into();
+    worker::save_look(&st.look);
+    tx.instant();
+    tx.request_poll();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn step_ascii_speed(host: &mut dyn InfiniteHost, delta: i16) {
+    let st = host.infinite_mut();
+    let next = (st.look.ascii_speed as i16 + delta).clamp(10, 100) as u8;
+    if next == st.look.ascii_speed {
+        return;
+    }
+    st.look.ascii_speed = next;
+    worker::save_look(&st.look);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_ascii_filter(host: &mut dyn InfiniteHost, filter: &str, tx: &mut Tx) {
+    let allowed = ["all", "scenes", "sea", "nature", "space", "dark", "light", "minimal"];
+    let f = if allowed.contains(&filter) { filter } else { "all" };
+    let st = host.infinite_mut();
+    if st.ascii_filter == f {
+        return;
+    }
+    st.ascii_filter = f.into();
+    tx.instant();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn shuffle_ascii(host: &mut dyn InfiniteHost, tx: &mut Tx) {
+    let (filter, query, current) = {
+        let st = host.infinite();
+        (st.ascii_filter.clone(), st.ascii_search.text.clone(), st.look.ascii_theme.clone())
+    };
+    let pool: Vec<&'static str> = ascii::visible(&filter, &query)
+        .into_iter()
+        .map(|t| t.id)
+        .filter(|id| *id != current)
+        .collect();
+    if pool.is_empty() {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as usize)
+        .unwrap_or(0);
+    set_ascii_theme(host, pool[nanos % pool.len()], tx);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -367,6 +367,8 @@ fn trailing_inner(s: &App, p: &Pal, scope: &str, meta: &ToolbarModelMeta) -> Vec
     });
     let dictating = crate::dictation::is_active(s);
     let mut out = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    out.push(crate::surfaces::infinite::view::wallpaper_button::<App>(p).mr(MIC_GAP));
     // Shell mode keeps Exit 12 pt before Send (`me-3`: 10 pt + 2 pt toolbar gap), unless a
     // dictation also runs beside it (`editor.tsx:491-528`).
     if shell {

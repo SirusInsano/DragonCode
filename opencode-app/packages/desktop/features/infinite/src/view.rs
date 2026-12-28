@@ -249,7 +249,7 @@ fn rotation_counter(st: &crate::InfiniteState) -> Option<String> {
     })
 }
 
-/// Persistent session header token readout (`Total ... · IP ...`) beside the context ring.
+/// Persistent session header token readout (`Total ... Â· IP ...`) beside the context ring.
 pub fn header_tokens<H: InfiniteHost + PopupHost + 'static>(
     s: &H,
     p: &Pal,
@@ -260,9 +260,9 @@ pub fn header_tokens<H: InfiniteHost + PopupHost + 'static>(
     let all_compact = format_compact(stats.all_time.total);
     let ip_compact = format_compact(stats.ip_tokens.total);
     let label = if compact {
-        format!("{all_compact} · {ip_compact}")
+        format!("{all_compact} Â· {ip_compact}")
     } else {
-        format!("Total {all_compact} · IP {ip_compact}")
+        format!("Total {all_compact} Â· IP {ip_compact}")
     };
     let ip_label = if stats.ip.is_empty() {
         "IP".to_string()
@@ -270,7 +270,7 @@ pub fn header_tokens<H: InfiniteHost + PopupHost + 'static>(
         format!("IP ({})", stats.ip)
     };
     let tip = format!(
-        "Total: {} · {ip_label}: {}",
+        "Total: {} Â· {ip_label}: {}",
         format_exact(stats.all_time.total),
         format_exact(stats.ip_tokens.total)
     );
@@ -300,6 +300,28 @@ pub fn header_tokens<H: InfiniteHost + PopupHost + 'static>(
             );
         })
         .child(text(label).font(PILL_TEXT.features("\"tnum\"")).color(p.faint))
+}
+
+/// Compact "Fundo" trigger shown in the composer toolbar, like the Archive bar in the video.
+pub fn wallpaper_button<H: InfiniteHost + 'static>(p: &Pal) -> El {
+    row()
+        .key("inf-toolbar-wallpaper")
+        .role("button")
+        .label("Fundo")
+        .help("Troca o wallpaper (ASCII ou foto/vídeo) e a transparência do chat.".to_string())
+        .h(26.0)
+        .px(8.0)
+        .radius(7.0)
+        .gap(5.0)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover(p.hover)
+        .press(p.pressed)
+        .on_press(|s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            crate::open_dialog(s, DialogKind::Personalization);
+        })
+        .child(text("Fundo").font(SMALL).color(p.muted))
 }
 
 /// Bottom control strip mounted inside Rune's main window column.
@@ -407,6 +429,13 @@ pub fn bottom_bar<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
         crate::open_dialog(s, DialogKind::AgentsMd);
     });
 
+    let wallpaper_btn = bar_btn(p, "inf-wallpaper-btn", "Wallpaper", false)
+        .help("Animated ASCII wallpapers, background photo/video, and chat box transparency.".to_string())
+        .on_press(|s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            crate::open_dialog(s, DialogKind::Personalization);
+        });
+
     let settings_btn = bar_btn(p, "inf-settings-btn", "Settings", false)
         .help("Connection options, appearance and window size.".to_string())
         .on_press(|s: &mut H, tx: &mut Tx| {
@@ -422,26 +451,26 @@ pub fn bottom_bar<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
     } else {
         p.success
     };
-    // Under Auto the bar names the route Auto found: "Auto · WARP", as the Electron bar does.
+    // Under Auto the bar names the route Auto found: "Auto Â· WARP", as the Electron bar does.
     let mode_text = if st.selected == "AUTO" {
-        format!("Auto · {}", mode_label(&st.mode))
+        format!("Auto Â· {}", mode_label(&st.mode))
     } else {
         mode_label(&st.mode).to_string()
     };
     // shortcut: told apart by the message `select_mode` / `fix_connection` set; a mode switch
     // connects, only a rotation changes the IP. Upgrade to a field when more busy kinds appear.
     let busy_word = if st.status_message.starts_with("Switching connection")
-        || st.status_message == "Finding a working route…"
+        || st.status_message == "Finding a working routeâ€¦"
     {
-        "Connecting…".to_string()
+        "Connectingâ€¦".to_string()
     } else if let Some(cnt) = rotation_counter(st) {
         if st.status_message.starts_with("Testing ") {
-            format!("Testing IP ({cnt})…")
+            format!("Testing IP ({cnt})â€¦")
         } else {
-            format!("Changing IP ({cnt})…")
+            format!("Changing IP ({cnt})â€¦")
         }
     } else {
-        "Changing IP…".to_string()
+        "Changing IPâ€¦".to_string()
     };
     let summary = if st.verbose_status {
         let mut parts = vec![mode_text];
@@ -453,7 +482,7 @@ pub fn bottom_bar<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
         } else if active_busy {
             parts.push(busy_word);
         }
-        parts.join(" · ")
+        parts.join(" Â· ")
     } else {
         // Short status: the mode and one word, no IP (verbose carries it), like the Electron bar.
         let state_word = if active_busy {
@@ -466,7 +495,7 @@ pub fn bottom_bar<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
         } else {
             "Connected"
         };
-        format!("{mode_text} · {state_word}")
+        format!("{mode_text} Â· {state_word}")
     };
 
     let status_pill = row()
@@ -504,6 +533,7 @@ pub fn bottom_bar<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
         .child(new_ip_btn)
         .child(auto_btn)
         .child(agents_md_btn)
+        .child(wallpaper_btn)
         .child(settings_btn)
         .child(status_slot);
 
@@ -922,9 +952,9 @@ fn basic_settings_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
     } else {
         for (idx, h) in st.history.iter().enumerate() {
             let outcome = if h.ok { "ok" } else { "failed" };
-            let ip_part = if h.ip.is_empty() { String::new() } else { format!(" · IP {}", h.ip) };
+            let ip_part = if h.ip.is_empty() { String::new() } else { format!(" Â· IP {}", h.ip) };
             history_col = history_col.child(
-                text(format!("{} · {} · {}{}", h.time_label, h.mode, outcome, ip_part))
+                text(format!("{} Â· {} Â· {}{}", h.time_label, h.mode, outcome, ip_part))
                     .key(format!("inf-hist-{idx}"))
                     .font(SMALL)
                     .color(if h.ok { p.muted } else { p.danger }),
@@ -1103,7 +1133,7 @@ fn basic_settings_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
             p,
             "inf-card-attempts",
             "Auto-rotate attempts",
-            "How many new IPs Auto-rotate tries, each checked on a temporary session, before it stops and tells you. More attempts find a free IP more often but can take longer. 15 to 50, default 15 — or check Rotate until it works.",
+            "How many new IPs Auto-rotate tries, each checked on a temporary session, before it stops and tells you. More attempts find a free IP more often but can take longer. 15 to 50, default 15 â€” or check Rotate until it works.",
             attempts_col,
         ))
         .child(card_box(
@@ -1223,7 +1253,7 @@ fn advanced_settings_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
         warp_col = warp_col.child(text(note.clone()).font(SMALL).color(p.muted).wrap());
     }
 
-    let proxy_file_btn = button("Choose file…", ButtonVariant::Ghost)
+    let proxy_file_btn = button("Choose fileâ€¦", ButtonVariant::Ghost)
         .disabled(busy)
         .on_press(|_s: &mut H, tx: &mut Tx| {
             let options = FileDialogOptions {
@@ -1373,7 +1403,7 @@ fn advanced_settings_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
                 .child(text("Some providers change the IP when a URL is opened. Leave empty if your proxy already changes the IP per request.").font(BODY).color(p.muted).w_full().wrap())
                 .child(
                     TextInput::new(&st.rotate_url_input)
-                        .placeholder("https://provider.example/rotate?key=…")
+                        .placeholder("https://provider.example/rotate?key=â€¦")
                         .label("Change IP URL")
                         .width(None)
                         .height(34.0)
@@ -1447,21 +1477,21 @@ fn providers_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
     } else if deep_key {
         "connected"
     } else {
-        "listed — sign in"
+        "listed â€” sign in"
     };
     let omni_label = if !omni_listed {
         "not listed"
     } else if omni_key {
         "configured"
     } else {
-        "listed — add a key"
+        "listed â€” add a key"
     };
 
     let login_btn = chip::<H>(
         p,
         "inf-prov-login",
         if busy {
-            "Waiting for DeepAI…"
+            "Waiting for DeepAIâ€¦"
         } else if deep_key {
             "Sign in again"
         } else {
@@ -1490,7 +1520,7 @@ fn providers_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
     let save_btn = chip::<H>(
         p,
         "inf-prov-save",
-        if busy { "Saving…" } else { "Save providers" },
+        if busy { "Savingâ€¦" } else { "Save providers" },
         true,
         busy,
         "",
@@ -1534,14 +1564,14 @@ fn providers_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
         .child(card_box(
             p,
             "inf-prov-deepai",
-            &format!("DeepAI  ·  {deep_label}"),
+            &format!("DeepAI  Â·  {deep_label}"),
             "Sign in with your DeepAI account. The browser opens DeepAI, you approve access, and this window saves the resulting account key automatically. No API key is needed.",
             deep_col,
         ))
         .child(card_box(
             p,
             "inf-prov-omniroute",
-            &format!("OmniRoute  ·  {omni_label}"),
+            &format!("OmniRoute  Â·  {omni_label}"),
             "Put any OpenAI-compatible address: a local OmniRoute such as http://127.0.0.1:20128/v1 or a server. When you save, the app asks that address for its real model list and stores it.",
             col()
                 .w_full()
@@ -1815,28 +1845,6 @@ fn personalization_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
         );
     }
 
-    let bg_pick_btn = button("Choose image or video…", ButtonVariant::Ghost)
-        .on_press(|_s: &mut H, tx: &mut Tx| {
-            let options = FileDialogOptions {
-                title: "Choose background image or video".into(),
-                ..Default::default()
-            }
-            .filter("Images and videos", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "m4v", "mov"]);
-            tx.open_file(options, |s: &mut H, result, _| {
-                if let Ok(Some(path)) = result {
-                    crate::load_background_file(s, &path);
-                }
-            });
-        })
-        .build(&kit(p));
-    let bg_rm_btn = button("Remove", ButtonVariant::Ghost)
-        .disabled(look.bg_path.is_empty())
-        .on_press(|s: &mut H, tx: &mut Tx| {
-            tx.instant();
-            crate::clear_background(s);
-        })
-        .build(&kit(p));
-
     let bg_file_label = if look.bg_path.is_empty() {
         "PNG, JPG, GIF, WebP or an MP4/MOV video; GIFs and videos loop, videos play muted".to_string()
     } else {
@@ -1847,10 +1855,228 @@ fn personalization_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
             .to_string()
     };
 
+    let ascii_visible = crate::ascii::visible(&st.ascii_filter, &st.ascii_search.text);
+    let mut ascii_grid = row().w_full().gap(8.0).wrap();
+    for t in &ascii_visible {
+        let id = t.id;
+        let active = look.ascii_theme == id;
+        let sky = crate::parse_hex_color(t.sky).unwrap_or(p.layer2);
+        let dot = crate::parse_hex_color(t.accent).unwrap_or(p.muted);
+        ascii_grid = ascii_grid.child(
+            row()
+                .key(format!("inf-ascii-t-{id}"))
+                .role("button")
+                .label(t.name.to_owned())
+                .help(format!("{} - {}", t.name, if t.light { "light" } else { "dark" }))
+                .w(172.0)
+                .h(40.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .fill(if active { p.bg_accent } else { p.layer2 })
+                .border(if active { 1.0 } else { 0.5 }, if active { p.accent } else { p.border_muted })
+                .hover(if active { p.bg_accent } else { p.hover })
+                .press(p.pressed)
+                .on_press(move |s: &mut H, tx: &mut Tx| crate::set_ascii_theme(s, id, tx))
+                .child(el().w(18.0).h(18.0).radius(9.0).fill(sky).border(0.5, dot))
+                .child(text(t.name).font(SMALL).color(if active { p.text } else { p.muted }).truncate().shrink()),
+        );
+    }
+    if ascii_visible.is_empty() {
+        ascii_grid = ascii_grid.child(text("No wallpapers match.").font(SMALL).color(p.faint));
+    }
+    let mut ascii_filters = row().w_full().gap(6.0).wrap();
+    for (fid, flabel) in crate::ascii::FILTERS {
+        ascii_filters = ascii_filters.child(
+            chip::<H>(p, &format!("inf-ascii-f-{fid}"), flabel, st.ascii_filter == fid, false, "")
+                .on_press(move |s: &mut H, tx: &mut Tx| crate::set_ascii_filter(s, fid, tx)),
+        );
+    }
+    let mut style_row = row().w_full().gap(6.0).wrap();
+    for (sid, slabel) in [("ascii", "ASCII"), ("braille", "Braille"), ("blocks", "Blocks"), ("katakana", "Katakana")] {
+        style_row = style_row.child(
+            chip::<H>(p, &format!("inf-ascii-s-{sid}"), slabel, look.ascii_style == sid, false, "")
+                .on_press(move |s: &mut H, tx: &mut Tx| crate::set_ascii_style(s, sid, tx)),
+        );
+    }
+    let mut density_row = row().w_full().gap(6.0).wrap();
+    for (did, dlabel) in [("fine", "Fine"), ("normal", "Normal"), ("chunky", "Chunky")] {
+        density_row = density_row.child(
+            chip::<H>(p, &format!("inf-ascii-d-{did}"), dlabel, look.ascii_density == did, false, "")
+                .on_press(move |s: &mut H, tx: &mut Tx| crate::set_ascii_density(s, did, tx)),
+        );
+    }
+    let ascii_active = !look.ascii_theme.is_empty();
+    let has_photo = !look.bg_path.is_empty();
+    let chat_clear = look.composer_opacity <= 35;
+    let mut quick_row = row().w_full().gap(8.0).wrap().center_y();
+    for (id, label) in [("koi", "Koi"), ("aurora", "Aurora")] {
+        quick_row = quick_row.child(
+            chip::<H>(p, &format!("inf-ascii-quick-{id}"), label, look.ascii_theme == id, false, "Aplica na hora.")
+                .on_press(move |s: &mut H, tx: &mut Tx| crate::set_ascii_theme(s, id, tx)),
+        );
+    }
+    quick_row = quick_row.child(
+        chip::<H>(p, "inf-ascii-quick-photo", "Minha foto", !ascii_active && has_photo, false, "Usa tua foto como fundo normal.")
+            .on_press(|s: &mut H, tx: &mut Tx| {
+                tx.instant();
+                if !s.infinite().look.bg_path.is_empty() {
+                    crate::set_ascii_theme(s, "off", tx);
+                    return;
+                }
+                let options = FileDialogOptions {
+                    title: "Escolher foto de fundo".into(),
+                    ..Default::default()
+                }
+                .filter("Imagens e videos", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "m4v", "mov"]);
+                tx.open_file(options, |s: &mut H, result, tx| {
+                    if let Ok(Some(path)) = result {
+                        crate::load_background_file(s, &path);
+                        crate::set_ascii_theme(s, "off", tx);
+                        tx.instant();
+                    }
+                });
+            }),
+    );
+    quick_row = quick_row.child(
+        chip::<H>(p, "inf-ascii-quick-photo-ascii", "Foto em ASCII", look.ascii_theme == "custom", false, "Transforma tua foto no wallpaper ASCII.")
+            .on_press(|s: &mut H, tx: &mut Tx| {
+                tx.instant();
+                if !s.infinite().look.bg_path.is_empty() {
+                    crate::set_ascii_theme(s, "custom", tx);
+                    return;
+                }
+                let options = FileDialogOptions {
+                    title: "Escolher foto pro ASCII".into(),
+                    ..Default::default()
+                }
+                .filter("Imagens e videos", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "m4v", "mov"]);
+                tx.open_file(options, |s: &mut H, result, tx| {
+                    if let Ok(Some(path)) = result {
+                        crate::load_background_file(s, &path);
+                        crate::set_ascii_theme(s, "custom", tx);
+                        tx.instant();
+                    }
+                });
+            }),
+    );
+    quick_row = quick_row.child(
+        chip::<H>(p, "inf-ascii-chat-clear", "Chat transparente", chat_clear, false, "Deixa o campo de mensagem transparente pra ver o wallpaper.")
+            .on_press(|s: &mut H, tx: &mut Tx| {
+                tx.instant();
+                let is_clear = s.infinite().look.composer_opacity <= 35;
+                crate::set_chat_transparent(s, !is_clear);
+            }),
+    );
+    let ascii_body = col()
+        .w_full()
+        .gap(10.0)
+        .child(quick_row)
+        .child(rule(0.5, p.border_muted))
+        .child(
+            TextInput::new(&st.ascii_search)
+                .placeholder("Buscar wallpaper...")
+                .label("Buscar wallpaper")
+                .width(None)
+                .height(34.0)
+                .on_edit(|s: &mut H| &mut s.infinite_mut().ascii_search)
+                .build(&kit(p)),
+        )
+        .child(ascii_filters)
+        .child(ascii_grid)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .wrap()
+                .center_y()
+                .child(
+                    chip::<H>(p, "inf-ascii-shuffle", "Shuffle", false, ascii_visible.len() < 2, "Escolhe um wallpaper aleatorio da lista.")
+                        .on_press(|s: &mut H, tx: &mut Tx| crate::shuffle_ascii(s, tx)),
+                )
+                .child(
+                    chip::<H>(p, "inf-ascii-off", "Off", !ascii_active, false, "Desliga o ASCII e volta pra tua foto/video de fundo.")
+                        .on_press(|s: &mut H, tx: &mut Tx| crate::set_ascii_theme(s, "off", tx)),
+                )
+                .child(
+                    chip::<H>(p, "inf-ascii-pause", if look.bg_paused { "Play" } else { "Pause" }, look.bg_paused, !ascii_active && !crate::is_video_path(&look.bg_path), "Pausa a animacao (ASCII ou video).")
+                        .on_press(|s: &mut H, tx: &mut Tx| {
+                            tx.instant();
+                            crate::toggle_bg_paused(s);
+                        }),
+                ),
+        )
+        .child(text("Estilo do glyph").font(SMALL).color(p.muted))
+        .child(style_row)
+        .child(text("Densidade").font(SMALL).color(p.muted))
+        .child(density_row)
+        .child(percent_slider::<H>(p, "inf-sl-ascii-speed", "Velocidade", look.ascii_speed, 10, |l| l.ascii_speed, crate::step_ascii_speed))
+        .child(rule(0.5, p.border_muted))
+        .child(text("Foto / video de fundo (tambem usado no 'Your background')").font(BODY_MED).color(p.text))
+        .child(
+            row()
+                .gap(10.0)
+                .wrap()
+                .center_y()
+                .child(
+                    button("Escolher foto/video...", ButtonVariant::Ghost)
+                        .on_press(|_s: &mut H, tx: &mut Tx| {
+                            let options = FileDialogOptions {
+                                title: "Escolher foto ou video de fundo".into(),
+                                ..Default::default()
+                            }
+                            .filter("Imagens e videos", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "m4v", "mov"]);
+                            tx.open_file(options, |s: &mut H, result, _| {
+                                if let Ok(Some(path)) = result {
+                                    crate::load_background_file(s, &path);
+                                }
+                            });
+                        })
+                        .build(&kit(p)),
+                )
+                .child(
+                    button("Remover", ButtonVariant::Ghost)
+                        .disabled(look.bg_path.is_empty())
+                        .on_press(|s: &mut H, tx: &mut Tx| {
+                            tx.instant();
+                            crate::clear_background(s);
+                        })
+                        .build(&kit(p)),
+                )
+                .child(text(bg_file_label.clone()).font(SMALL).color(p.faint)),
+        )
+        .child(percent_slider::<H>(p, "inf-sl-bg", "Opacidade da interface", look.bg_opacity, 0, |l| l.bg_opacity, crate::step_bg_opacity))
+        .child(percent_slider::<H>(p, "inf-sl-comp-quick", "Opacidade do chat (campo de msg)", look.composer_opacity, 0, |l| l.composer_opacity, crate::step_composer_opacity))
+        .child(percent_slider::<H>(p, "inf-sl-blur", "Blur do fundo", look.bg_blur, 0, |l| l.bg_blur, crate::step_bg_blur))
+        .child(
+            row()
+                .gap(8.0)
+                .wrap()
+                .center_y()
+                .child(text("Encaixe").font(SMALL).color(p.muted).w(120.0))
+                .child(chip::<H>(p, "inf-fit-fill", "Preencher", look.bg_fit != "fit", false, "").on_press(|s: &mut H, tx: &mut Tx| {
+                    tx.instant();
+                    crate::set_bg_fit(s, "fill");
+                }))
+                .child(chip::<H>(p, "inf-fit-fit", "Mostrar inteiro", look.bg_fit == "fit", false, "").on_press(|s: &mut H, tx: &mut Tx| {
+                    tx.instant();
+                    crate::set_bg_fit(s, "fit");
+                })),
+        )
+        .child(text("Dica: escolhe 'Your background' pra transformar tua foto no wallpaper ASCII. A opacidade do chat deixa o campo de conversa transparente.").font(SMALL).color(p.faint));
+
     col()
         .key("inf-personalization-body")
         .w_full()
         .gap(18.0)
+        .child(card_box(
+            p,
+            "inf-pers-ascii",
+            "Wallpapers & fundo",
+            "ASCII animado, tua foto/video e transparencia do chat - tudo aqui (clica e aplica).",
+            ascii_body,
+        ))
         .child(card_box(
             p,
             "inf-pers-theme",
@@ -2010,45 +2236,51 @@ fn personalization_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
                         .child(button("Apply", ButtonVariant::Ghost).on_press(|s: &mut H, tx: &mut Tx| { tx.instant(); crate::apply_modal_size(s); }).build(&kit(p)))
                         .child(button("Reset size", ButtonVariant::Ghost).on_press(|s: &mut H, tx: &mut Tx| { tx.instant(); crate::reset_modal_size(s); }).build(&kit(p))),
                 )
-                .child(text("Minimum 420 × 320. Dragging the window's edges works too.").font(SMALL).color(p.faint)),
+                .child(text("Minimum 420 Ã— 320. Dragging the window's edges works too.").font(SMALL).color(p.faint)),
         ))
         .child(card_box(
             p,
-            "inf-pers-bg",
-            "Background",
-            "Your own picture or video behind the window. It stays on this computer.",
+            "inf-pers-opacity",
+            "Settings window",
+            "How solid this window is. Lower shows more of what is behind it.",
+            percent_slider::<H>(p, "inf-sl-dialog", "Window opacity", look.dialog_opacity, 0, |l| l.dialog_opacity, crate::step_dialog_opacity),
+        ))
+        .child(card_box(
+            p,
+            "inf-pers-dialog",
+            "Window size",
+            "Width and height in pixels. Dragging any edge or corner of this window does the same.",
             col()
                 .w_full()
                 .gap(8.0)
-                .child(text("Background image").font(BODY_MED).color(p.text))
-                .child(row().gap(10.0).wrap().center_y().child(bg_pick_btn).child(bg_rm_btn).child(text(bg_file_label).font(SMALL).color(p.faint)))
-                .child(percent_slider::<H>(p, "inf-sl-bg", "Interface opacity", look.bg_opacity, 0, |l| l.bg_opacity, crate::step_bg_opacity))
-                .child(text("Every panel, bar, card and field over the background follows this.").font(SMALL).color(p.faint))
-                .child(percent_slider::<H>(p, "inf-sl-blur", "Background blur", look.bg_blur, 0, |l| l.bg_blur, crate::step_bg_blur))
                 .child(
                     row()
+                        .w_full()
                         .gap(8.0)
                         .wrap()
                         .center_y()
-                        .child(text("Fit").font(SMALL).color(p.muted).w(140.0))
-                        .child(chip::<H>(p, "inf-fit-fill", "Fill the window", look.bg_fit != "fit", false, "").on_press(|s: &mut H, tx: &mut Tx| {
-                            tx.instant();
-                            crate::set_bg_fit(s, "fill");
-                        }))
-                        .child(chip::<H>(p, "inf-fit-fit", "Show all of it", look.bg_fit == "fit", false, "").on_press(|s: &mut H, tx: &mut Tx| {
-                            tx.instant();
-                            crate::set_bg_fit(s, "fit");
-                        }))
-                        .child(if crate::is_video_path(&look.bg_path) {
-                            chip::<H>(p, "inf-bg-pause", if look.bg_paused { "Play video" } else { "Pause video" }, false, false, "")
-                                .on_press(|s: &mut H, tx: &mut Tx| {
-                                    tx.instant();
-                                    crate::toggle_bg_paused(s);
-                                })
-                        } else {
-                            el()
-                        }),
-                ),
+                        .child(
+                            TextInput::new(&st.modal_w_input)
+                                .placeholder("1120")
+                                .label("Width")
+                                .width(Some(96.0))
+                                .height(34.0)
+                                .on_edit(|s: &mut H| &mut s.infinite_mut().modal_w_input)
+                                .build(&kit(p)),
+                        )
+                        .child(
+                            TextInput::new(&st.modal_h_input)
+                                .placeholder("840")
+                                .label("Height")
+                                .width(Some(96.0))
+                                .height(34.0)
+                                .on_edit(|s: &mut H| &mut s.infinite_mut().modal_h_input)
+                                .build(&kit(p)),
+                        )
+                        .child(button("Apply", ButtonVariant::Ghost).on_press(|s: &mut H, tx: &mut Tx| { tx.instant(); crate::apply_modal_size(s); }).build(&kit(p)))
+                        .child(button("Reset size", ButtonVariant::Ghost).on_press(|s: &mut H, tx: &mut Tx| { tx.instant(); crate::reset_modal_size(s); }).build(&kit(p))),
+                )
+                .child(text("Minimum 420 x 320. Dragging the window's edges works too.").font(SMALL).color(p.faint)),
         ))
         .child(card_box(
             p,
@@ -2086,7 +2318,7 @@ fn personalization_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
                         .wrap()
                         .center_y()
                         .child(
-                            button("Export…", ButtonVariant::Ghost)
+                            button("Exportâ€¦", ButtonVariant::Ghost)
                                 .on_press(|_s: &mut H, tx: &mut Tx| {
                                     let options = FileDialogOptions {
                                         title: "Save look".into(),
@@ -2103,7 +2335,7 @@ fn personalization_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
                                 .build(&kit(p)),
                         )
                         .child(
-                            button("Import…", ButtonVariant::Ghost)
+                            button("Importâ€¦", ButtonVariant::Ghost)
                                 .on_press(|_s: &mut H, tx: &mut Tx| {
                                     let options = FileDialogOptions { title: "Load look".into(), ..Default::default() }.filter("Look", &["json"]);
                                     tx.open_file(options, |s: &mut H, result, _| {
@@ -2236,13 +2468,13 @@ pub fn recovery_banner<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> Option<El> 
     let fill_c = scale_alpha(base_bg, st.look.recovery_opacity);
     let border_c = crate::parse_hex_color(&st.look.recovery_color).unwrap_or(p.danger);
     let detail = if st.recovery_message.is_empty() {
-        "Free limit reached. Changing the IP…".to_string()
+        "Free limit reached. Changing the IPâ€¦".to_string()
     } else {
         st.recovery_message.clone()
     };
     let title = match rotation_counter(st) {
-        Some(cnt) => format!("Changing exit IP · Attempt {cnt}…"),
-        None => "Changing exit IP…".to_string(),
+        Some(cnt) => format!("Changing exit IP Â· Attempt {cnt}â€¦"),
+        None => "Changing exit IPâ€¦".to_string(),
     };
     Some(
         col()

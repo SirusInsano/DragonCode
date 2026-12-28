@@ -295,7 +295,19 @@ pub(crate) fn scale_color_alpha(c: rune::Color, pct: u8) -> rune::Color {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn background_layer(s: &App) -> Option<rune::El> {
-    let look = &s.infinite().look;
+    let st = s.infinite();
+    let look = &st.look;
+    if !look.ascii_theme.is_empty() {
+        let px = st.ascii.pixels.clone();
+        return Some(
+            rune::el()
+                .key("infinite-wallpaper-ascii")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(&px, rune::SurfaceFit::Fill),
+        );
+    }
     let fit = if look.bg_fit == "fit" { rune::SurfaceFit::Fit } else { rune::SurfaceFit::Fill };
     // 100 on the slider is a 20 pt blur: soft enough to read over, still shows the picture's colors.
     let blur = look.bg_blur as f32 * 0.2;
@@ -334,7 +346,8 @@ pub(crate) fn background_layer(_s: &App) -> Option<rune::El> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn window_pal(s: &App, p: std::sync::Arc<crate::palette::Pal>) -> std::sync::Arc<crate::palette::Pal> {
     let st = s.infinite();
-    let pct = if st.bg_image.is_none() && st.bg_video.is_none() { 100 } else { st.look.bg_opacity };
+    let has_bg = st.bg_image.is_some() || st.bg_video.is_some() || !st.look.ascii_theme.is_empty();
+    let pct = if has_bg { st.look.bg_opacity } else { 100 };
     opencode_feature_infinite::view::faded_pal_arc(p, pct, parse_hex_color(&st.look.accent_color))
 }
 
