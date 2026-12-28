@@ -43,6 +43,8 @@ param(
   [string]$Out
 )
 $ErrorActionPreference = 'Stop'
+if ($null -eq $IsWindows) { $IsWindows = $true }
+if ($null -eq $IsLinux) { $IsLinux = $false }
 $root = Split-Path $PSScriptRoot -Parent
 if ($Playground -and -not $PSBoundParameters.ContainsKey('Port')) { $Port = 8791 }
 if (-not $Out) { $Out = Join-Path $root ($(if ($Playground) { 'target/web-playground' } else { 'target/web' })) }
@@ -218,10 +220,11 @@ if (-not $NoBuild) {
     } finally { Pop-Location }
   }
 
-  $meta = & $runCargo @wrap metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
+  $ws = Split-Path (Split-Path $root -Parent) -Parent
+  $meta = & $runCargo @wrap metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown --manifest-path (Join-Path $ws 'Cargo.toml') | ConvertFrom-Json
   if ($LASTEXITCODE) { throw "cargo metadata failed ($LASTEXITCODE)" }
   $wasm = Join-Path $meta.target_directory "wasm32-unknown-unknown/$buildProfile/opencode_web.wasm"
-  $want = (Select-String (Join-Path $root 'Cargo.lock') -Pattern '^name = "wasm-bindgen"$' -Context 0, 1).Context.PostContext[0] -replace '.*"(.*)".*', '$1'
+  $want = (Select-String (Join-Path $ws 'Cargo.lock') -Pattern '^name = "wasm-bindgen"$' -Context 0, 1).Context.PostContext[0] -replace '.*"(.*)".*', '$1'
   $have = (& wasm-bindgen --version) -replace 'wasm-bindgen ', ''
   if ($have -ne $want) { throw "wasm-bindgen $have doesn't match Cargo.lock's ${want}: cargo install wasm-bindgen-cli --version $want --locked" }
 
@@ -814,7 +817,9 @@ fs.writeFileSync(path.join(nextDir, 'split-manifest.json'), JSON.stringify(manif
   if (-not (Test-Path -LiteralPath $jsBuiltinsPath -PathType Leaf)) {
     throw "Missing generated js_builtins.rs at '$jsBuiltinsPath' (rebuild without -SkipCargo)."
   }
-  $pluginIndex = @(Get-Content -Raw -LiteralPath $pluginIndexPath | ConvertFrom-Json)
+  $pluginIndexParsed = Get-Content -Raw -LiteralPath $pluginIndexPath | ConvertFrom-Json
+  $pluginIndex = @()
+  if ($pluginIndexParsed -is [array]) { $pluginIndex = $pluginIndexParsed } else { $pluginIndex = @($pluginIndexParsed) }
   if ($pluginIndex.Count -eq 0) {
     throw "web plugin bytecode pack index is empty: $pluginIndexPath"
   }

@@ -266,11 +266,7 @@ pub(super) fn header_with_context(
             crate::plugin_host::header_surfaces_version(s),
             crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
         ),
-        (
-            s.infinite().token_stats.all_time.total,
-            s.infinite().token_stats.ip_tokens.total,
-            s.infinite().current_ip.clone(),
-        ),
+        infinite_inputs(s),
     );
     let target = info.map_or("none", |i| i.id.as_str());
     let (mut key_buf, mut key_owned) = ([0u8; 160], String::new());
@@ -279,6 +275,15 @@ pub(super) fn header_with_context(
         let context = HeaderContext { toggle_in_strip, launch, plugins: ctx_snap };
         col().w_full().child(header_in_with_toggle(s, p, info, t, "", context))
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn infinite_inputs(s: &App) -> (u64, u64, String) {
+    (s.infinite().token_stats.all_time.total, s.infinite().token_stats.ip_tokens.total, s.infinite().current_ip.clone())
+}
+#[cfg(target_arch = "wasm32")]
+fn infinite_inputs(_s: &App) -> (u64, u64, String) {
+    (0, 0, String::new())
 }
 
 /// The session header (`SessionIdentityHeader`, `SessionHeaderLayout`), keyed `{scope}-header`
