@@ -188,23 +188,28 @@ impl InfiniteHost for App {
         self.change_settings(|x| x.sounds.interface = !x.sounds.interface);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn dictation_engine(&self) -> &'static str {
         crate::dictation::DictationHost::dictation(self).engine_id()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_dictation_engine(&mut self, engine: &str, tx: &mut rune::Tx) {
         crate::dictation::set_engine_by_id(self, engine, tx);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn dictation_has_key(&self) -> bool {
         crate::dictation::DictationHost::dictation(self).has_google_key()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn save_dictation_key(&mut self, key: &str, tx: &mut rune::Tx) {
         crate::dictation::save_google_key_text(self, key, tx);
         self.infinite_mut().dictation_key_input = rune::TextEdit::new("");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_dictation_key_page(&mut self, tx: &mut rune::Tx) {
         crate::dictation::open_google_key_page(tx);
     }
