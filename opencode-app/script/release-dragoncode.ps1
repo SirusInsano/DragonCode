@@ -18,6 +18,8 @@
 param(
   [Parameter(Mandatory = $true)][string]$Version,
   [string]$Profile = "release-thin",
+  [switch]$SkipWeb,
+  [switch]$SkipCli,
   [switch]$SkipBuild,
   [switch]$DryRun
 )
@@ -44,15 +46,28 @@ $env:OPENCODE_RUNE_VERSION = $Version
 # A local proxy env breaks Zig/ghostty-vt fetches on Windows builders.
 Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:NO_PROXY -ErrorAction SilentlyContinue
 
-if (-not $SkipBuild) {
-  Write-Host "[release] building web UI"
-  Push-Location (Join-Path $root "packages\app")
-  try { & bun run build; if ($LASTEXITCODE) { throw "web UI build failed" } } finally { Pop-Location }
+if (-not $SkipBuild -and -not $SkipWeb) {
+  Write-Host "[release] building web UI (wasm32)"
+  # Inline profile values: Windows PowerShell 5.1 strips the TOML quotes web.ps1 would pass
+  # through --config otherwise, and cargo rejects the unquoted value.
+  if (-not $env:CARGO_PROFILE_RELEASE_OPT_LEVEL) { $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = "z" }
+  if (-not $env:CARGO_PROFILE_RELEASE_LTO) { $env:CARGO_PROFILE_RELEASE_LTO = "thin" }
+  if (-not $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS) { $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
+  if (-not $env:CARGO_PROFILE_RELEASE_DEBUG) { $env:CARGO_PROFILE_RELEASE_DEBUG = "0" }
+  if (-not $env:CARGO_PROFILE_RELEASE_STRIP) { $env:CARGO_PROFILE_RELEASE_STRIP = "debuginfo" }
+  if (-not $env:CARGO_PROFILE_RELEASE_INCREMENTAL) { $env:CARGO_PROFILE_RELEASE_INCREMENTAL = "false" }
+  $web = Join-Path $root "packages\desktop\scripts\web.ps1"
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $web -NoServe -FastRelease
+  if ($LASTEXITCODE) { throw "web UI build failed" }
+}
 
-  Write-Host "[release] building CLI"
+if (-not $SkipBuild -and -not $SkipCli) {
+  Write-Host "[release] building CLI $Version"
   Push-Location (Join-Path $root "packages\cli")
   try { & bun run build --single --baseline; if ($LASTEXITCODE) { throw "CLI build failed" } } finally { Pop-Location }
+}
 
+if (-not $SkipBuild) {
   Write-Host "[release] building Rune desktop $Version (channel stable)"
   & bun run (Join-Path $root "script\build-rune.ts") --profile $Profile --out dist/rune --release
   if ($LASTEXITCODE) { throw "Rune build failed" }

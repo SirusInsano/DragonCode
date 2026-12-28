@@ -27,12 +27,12 @@ The engine is the same: the Rust `infinite-core` recovery/proxy stack, the nativ
 
 Requirements: Bun 1.4+, Rust stable with MSVC target on Windows.
 
-```bash
+```powershell
 cd opencode-app
 bun install
-cd packages/app && bun run build
-cd ../cli && bun run build --single --baseline
-cd ../.. && bun script/build-rune.ts --profile release-thin --out dist/rune --fast
+cd packages\desktop; powershell -ExecutionPolicy Bypass -File scripts\web.ps1 -NoServe; cd ..\..
+cd packages\cli; bun run build --single --baseline; cd ..\..
+bun script/build-rune.ts --profile release-thin --out dist/rune --fast
 ```
 
 The fast local loop (`--fast`) forces a local build (`0.0.1`, no updater). For a release bundle, drop `--fast` and set `OPENCODE_CHANNEL` / `OPENCODE_VERSION` as described in [`docs/build.md`](docs/build.md).
