@@ -314,7 +314,6 @@ pub(crate) fn build_updater_config() -> RuneUpdaterConfig {
     let mac_team = MacTeamPolicy::Disabled;
 
     // Fork builds are unsigned and verified by the HTTPS feed's SHA-256 (`docs/releases.md`).
-    let _ = crate::windows::ACCEPTED_PUBLISHERS;
     let windows_publisher = WindowsPublisherPolicy::Disabled;
 
     // Keep Ed25519 verification disabled until Anomaly embeds a real verifying public key so
