@@ -139,11 +139,16 @@ fn done_page(p: &Product, root: &Path) -> Page {
 
 /// Native folder picker starting at `initial`. Returns `None` when cancelled.
 fn pick_folder(hwnd: HWND, initial: &Path) -> Option<PathBuf> {
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
     use windows_sys::Win32::UI::Shell::{
         BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
         SHGetPathFromIDListW,
     };
+
+    // SHBrowseForFolderW is a shell dialog and wants COM on this thread; the dialog may already
+    // have initialised it in another apartment, which is fine.
+    let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let uninit = com == S_OK || com == S_FALSE || com == windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
 
     unsafe extern "system" fn browse_proc(hwnd: HWND, msg: u32, _lp: LPARAM, data: LPARAM) -> i32 {
         if msg == BFFM_INITIALIZED && data != 0 {
@@ -165,6 +170,9 @@ fn pick_folder(hwnd: HWND, initial: &Path) -> Option<PathBuf> {
     // SAFETY: valid owner, title, callback and data for the duration of the modal call.
     let pidl = unsafe { SHBrowseForFolderW(&info) };
     if pidl.is_null() {
+        if com == S_OK || com == S_FALSE {
+            unsafe { CoUninitialize() };
+        }
         return None;
     }
     let mut buf = [0u16; 260];
@@ -172,6 +180,10 @@ fn pick_folder(hwnd: HWND, initial: &Path) -> Option<PathBuf> {
     let ok = unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) };
     // SAFETY: the shell allocates the PIDL with CoTaskMemAlloc, freed by CoTaskMemFree.
     unsafe { CoTaskMemFree(pidl.cast()) };
+    if com == S_OK || com == S_FALSE {
+        unsafe { CoUninitialize() };
+    }
+    let _ = uninit;
     if ok == 0 {
         return None;
     }

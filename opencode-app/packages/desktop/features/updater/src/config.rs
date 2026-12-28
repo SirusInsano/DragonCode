@@ -308,7 +308,9 @@ pub(crate) fn build_updater_config() -> RuneUpdaterConfig {
 
     // DragonCode fork builds are ad-hoc signed (no Apple Developer ID / notarization), so the
     // updater trusts the HTTPS feed's SHA-256 and the bundle ID instead of an Apple team.
-    let _ = (loopback_debug, MAC_SIGNING_TEAM, debug_skip_gatekeeper);
+    let _ = (loopback_debug, MAC_SIGNING_TEAM);
+    #[cfg(target_os = "macos")]
+    let _ = debug_skip_gatekeeper;
     let mac_team = MacTeamPolicy::Disabled;
 
     // Fork builds are unsigned and verified by the HTTPS feed's SHA-256 (`docs/releases.md`).
