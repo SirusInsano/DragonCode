@@ -201,7 +201,7 @@ fn remove_client(account: &Account, client_id: &str) {
 /// `country_code` is accepted by the API and then never answers, so there is nothing to pin.
 fn create_proxy(account: &Account) -> Result<(String, String), String> {
     let body = json!({
-        "description": "OpenCode Infinite",
+        "description": "DragonCode",
         "device_spec": "opencode",
         "proxy_config": {
             "initial_device_state": {

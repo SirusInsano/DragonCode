@@ -1,4 +1,4 @@
-// OpenCode Desktop half of the OpenCode Infinite plugin (Psychoscript, CommonJS).
+// OpenCode Desktop half of the DragonCode plugin (Psychoscript, CommonJS).
 // Keeps the fork's surfaces on top of the plugin API: bottom bar, live route status, settings
 // dialog with all tabs, status dialog/panel, token readout, composer pill, titlebar pill, commands
 // and Win+H voice dictation. All connection work goes through the sidecar on 127.0.0.1:18130.
@@ -210,8 +210,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function toast(message, variant) {
-        if (variant === "error") Toast.Error("OpenCode Infinite", message);
-        else Toast.Success("OpenCode Infinite", message);
+        if (variant === "error") Toast.Error("DragonCode", message);
+        else Toast.Success("DragonCode", message);
     }
 
     function themeInfo() {
@@ -1924,7 +1924,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     ctx.AddDialog({
         id: "status",
-        title: "OpenCode Infinite",
+        title: "DragonCode",
         size: "x-large",
         render: (view) =>
             view.Memo("infinite-status-dialog", version(), () =>
@@ -1987,7 +1987,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     label: "Infinite offline",
                     icon: "globe",
                     tone: "danger",
-                    title: "OpenCode Infinite: sidecar offline",
+                    title: "DragonCode: sidecar offline",
                 };
             }
             const sum = fmt.statusSummary(s, look);
@@ -1997,7 +1997,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 label,
                 icon: "globe",
                 tone: sum.dot === "status-danger" ? "danger" : busy || sum.dot === "status-warning" ? "warning" : "success",
-                title: `OpenCode Infinite: ${sum.text}`,
+                title: `DragonCode: ${sum.text}`,
             };
         },
         renderMenu: (view) => {
@@ -2074,7 +2074,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const sum = fmt.statusSummary(s, look);
             return {
                 label: sum.text,
-                title: `OpenCode Infinite: ${sum.text}`,
+                title: `DragonCode: ${sum.text}`,
                 icon: "globe",
                 busy: false,
                 pressed: false,
@@ -2104,7 +2104,7 @@ module.exports = plugin.defineWindow((ctx) => {
         {
             id: "status",
             title: "Infinite: status",
-            description: "Open the OpenCode Infinite status dialog",
+            description: "Open the DragonCode status dialog",
             group: "Infinite",
             slash: { name: "infinite-status" },
             run: () => actions.openStatus(),

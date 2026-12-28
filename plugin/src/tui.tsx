@@ -168,7 +168,7 @@ export default Plugin.define({
       const extra = tokens
         ? `\ntokens: total ${tokens.allTime?.total ?? 0} / IP ${tokens.ipTokens?.total ?? 0}${tokens.ip ? ` (${tokens.ip})` : ""}`
         : ""
-      await context.ui.dialog.alert({ title: "OpenCode Infinite", message: `${statusText(s)}${extra}` })
+      await context.ui.dialog.alert({ title: "DragonCode", message: `${statusText(s)}${extra}` })
     }
 
     const pickMode = async () => {

@@ -12,7 +12,7 @@ pub const EXE: &str = "opencode-desktop.exe";
 /// The app's packaged library beside [`EXE`] (`apps/desktop-thin` + `apps/desktop-library`).
 pub const DLL: &str = "opencode-desktop.dll";
 /// Display publisher name shown in Apps & features and PE `CompanyName`.
-pub const PUBLISHER: &str = "OpenCode";
+pub const PUBLISHER: &str = "DragonCode";
 pub const HOMEPAGE: &str = "https://opencode.ai";
 /// The official scheme and channel app IDs from `packages/desktop/electron-builder.config.ts`.
 pub const OPENCODE_SCHEME: &str = "opencode";
@@ -40,9 +40,9 @@ pub fn side_by_side(channel: Option<&str>) -> Option<&'static str> {
 /// entries and Apps & features entries differ from dev's.
 pub fn default_name(channel: Option<&str>) -> &'static str {
     match side_by_side(channel) {
-        Some("stable") => "OpenCode Infinite (Rune) Stable",
-        Some(_) => "OpenCode Infinite (Rune) Beta",
-        None => "OpenCode Infinite (Rune)",
+        Some("stable") => "DragonCode Stable",
+        Some(_) => "DragonCode Beta",
+        None => "DragonCode",
     }
 }
 

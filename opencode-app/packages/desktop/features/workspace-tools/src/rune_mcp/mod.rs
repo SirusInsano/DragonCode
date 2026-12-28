@@ -36,7 +36,7 @@ pub use self::sync::sync_window;
 use self::sync::Registration;
 
 pub const MCP_NAME: &str = "rune";
-pub const SESSION_NOT_OPEN_ERROR: &str = "This session isn't open in OpenCode Infinite (Rune)";
+pub const SESSION_NOT_OPEN_ERROR: &str = "This session isn't open in DragonCode";
 pub const REMOTE_BROWSER_MCP_ERROR: &str =
     "Local browser MCP tools are refused on remote servers to prevent access to the local machine network.";
 pub const REMOTE_HOST_CONTROL_MCP_ERROR: &str =
@@ -44,7 +44,7 @@ pub const REMOTE_HOST_CONTROL_MCP_ERROR: &str =
 pub const RPC_ATTACHED_BROWSER_MCP_ERROR: &str =
     "This session is attached to the built-in experimental.browser tools; local browser_* MCP tools are refused.";
 /// Sent in `initialize.result.instructions` for the attached `rune` client MCP server.
-pub const MCP_INSTRUCTIONS: &str = "OpenCode Infinite (Rune) UI tools for sessions open in OpenCode Infinite (Rune). Load the `rune-ui` skill before writing ```ui outlines.";
+pub const MCP_INSTRUCTIONS: &str = "DragonCode UI tools for sessions open in DragonCode. Load the `rune-ui` skill before writing ```ui outlines.";
 
 /// Whether an MCP tool name belongs to the legacy local `browser_*` / `browser_cdp` tool family.
 pub fn is_browser_tool(name: &str) -> bool {

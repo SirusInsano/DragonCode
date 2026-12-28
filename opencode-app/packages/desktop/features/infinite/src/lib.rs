@@ -966,7 +966,7 @@ pub fn check_ip_now(host: &mut dyn InfiniteHost) {
 /// out on purpose: they belong to the person, not to a report.
 pub fn diagnostics_text(st: &InfiniteState) -> String {
     let mut out = String::new();
-    out.push_str("OpenCode Infinite diagnostics\n");
+    out.push_str("DragonCode diagnostics\n");
     out.push_str(&format!("mode: {} (selected: {})\n", st.mode, st.selected));
     out.push_str(&format!(
         "auto-rotate: {}  warp engine: {}  used IPs: {}\n",

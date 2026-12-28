@@ -2333,7 +2333,7 @@ fn agents_md_body<H: InfiniteHost + 'static>(s: &H, p: &Pal) -> El {
             "Default",
             active == "default",
             false,
-            "The instruction set that ships with OpenCode Infinite.",
+            "The instruction set that ships with DragonCode.",
         )
         .on_press(|s: &mut H, tx: &mut Tx| {
             tx.instant();

@@ -1,4 +1,4 @@
-// OpenCode Infinite plugin updater (Psychoscript, CommonJS).
+// DragonCode plugin updater (Psychoscript, CommonJS).
 // Trust anchor: an RSA-3072 public key compiled into this file. plugin-update.json on GitLab
 // main is trusted only with a valid PKCS#1 v1.5 SHA-256 signature from the offline release key.
 // Nothing fetched from the network is executed: the fixed PowerShell command below downloads
@@ -376,7 +376,7 @@ function parseReleaseNotes(text, version) {
         notes: {
             version,
             tag,
-            name: typeof data.name === "string" && data.name.trim() ? data.name.trim() : "OpenCode Infinite plugin v" + version,
+            name: typeof data.name === "string" && data.name.trim() ? data.name.trim() : "DragonCode plugin v" + version,
             releasedAt: typeof data.released_at === "string" ? data.released_at : "",
             description,
             url: releaseUrl(version),
@@ -472,7 +472,7 @@ function buildUpdateScript(version, sha256) {
         "  if($cfg.PSObject.Properties.Name -contains 'plugins'){$cfg.plugins=$kept}else{$cfg|Add-Member -NotePropertyName plugins -NotePropertyValue $kept}",
         "  [IO.File]::WriteAllText($config,($cfg|ConvertTo-Json -Depth 100 -Compress),(New-Object System.Text.UTF8Encoding($false)))",
         "}",
-        "Set-Content -LiteralPath $log -Value ('OpenCode Infinite update '+$version) -Encoding UTF8",
+        "Set-Content -LiteralPath $log -Value ('DragonCode update '+$version) -Encoding UTF8",
         "try{",
         "  Note 'Downloading the signed release archive...'",
         "  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip -TimeoutSec 600",

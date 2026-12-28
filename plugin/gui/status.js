@@ -164,7 +164,7 @@ function routeReadiness(id, status, options) {
 function diagnosticsText(state, look) {
     const s = state.status;
     const o = state.options || {};
-    const lines = ["OpenCode Infinite diagnostics"];
+    const lines = ["DragonCode diagnostics"];
     if (s) {
         lines.push(`mode: ${s.mode} (active route ${s.active || "NONE"})`);
         lines.push(`exit IP: ${s.ip || "(none yet)"}`);
@@ -196,7 +196,7 @@ function renderStatus(view, env, kind) {
     const compact = kind === "panel";
     if (!s) {
         return ui.col({ key: "inf-status-offline", w: "full", gap: 10, pad: 16 }, [
-            ui.text("OpenCode Infinite", { size: 16, weight: "semibold" }),
+            ui.text("DragonCode", { size: 16, weight: "semibold" }),
             ui.text("Sidecar is not answering on 127.0.0.1:18130.", { size: 13, color: tc(ui, "danger") }),
             ui.text("Start the OpenCode server with the plugin enabled, or check that sidecar/bin/infinite-sidecar.exe exists.",
                 { size: 12, color: tc(ui, "weak"), wrap: true }),
