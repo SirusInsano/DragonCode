@@ -72,7 +72,8 @@ jobs:
 
       - name: Build CLI (linux-x64 baseline)
         working-directory: opencode-app/packages/cli
-        run: bun run build --single --baseline
+        # Headless build: the desktop bundles its own UI; the browser wasm web page is not needed.
+        run: bun run build --single --baseline --skip-web-ui
 
       - name: Build desktop + stage bundle
         working-directory: opencode-app
@@ -146,8 +147,15 @@ jobs:
         working-directory: opencode-app
         run: bun install --frozen-lockfile
 
+      - name: Build CLI (darwin-x64 baseline)
+        working-directory: opencode-app/packages/cli
+        run: bun run build --single --baseline --skip-web-ui
+
       - name: Build DragonCode.app (ad-hoc signed, bundles CLI)
         working-directory: opencode-app/packages/desktop
+        env:
+          # fetch-cli.mjs picks up the CLI just built from this checkout instead of npm.
+          OPENCODE_RUNE_CLI_BIN: ${{ github.workspace }}/opencode-app/packages/cli/dist/cli-darwin-x64-baseline/bin/opencode
         run: |
           mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/out"
           apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
