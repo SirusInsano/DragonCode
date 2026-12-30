@@ -701,6 +701,17 @@ cp -R "$(dirname "$BIN")/i18n" "$APP/Contents/Resources/i18n"
 ls "$APP/Contents/Resources/i18n"/*.spans > /dev/null || { echo "no language files in $(dirname "$BIN")/i18n" >&2; exit 1; }
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+# Built-in WARP tunnel helper: without bin/wireproxy-darwin-<arch> in Resources the app reports
+# "the built-in tunnel is missing" and Auto cannot use WARP on macOS.
+mac_arch=$([ "$target_triple" = "x86_64-apple-darwin" ] && echo x64 || echo arm64)
+for wp in "$ROOT/resources/bin/wireproxy-darwin-$mac_arch" "$ROOT/../resources/bin/wireproxy-darwin-$mac_arch"; do
+  if [ -f "$wp" ]; then
+    mkdir -p "$APP/Contents/Resources/bin"
+    cp "$wp" "$APP/Contents/Resources/bin/wireproxy-darwin-$mac_arch"
+    chmod 0755 "$APP/Contents/Resources/bin/wireproxy-darwin-$mac_arch"
+    break
+  fi
+done
 
 ESC_NAME=$(xml_escape "$APP_NAME")
 ESC_PRODUCT=$(xml_escape "$PRODUCT_NAME")
